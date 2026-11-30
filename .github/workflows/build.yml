@@ -85,20 +85,21 @@ jobs:
           ref: main
           fetch-depth: 1
           path: actions
+          persist-credentials: false
           sparse-checkout: |
-            .github/actions/teleport-local-copy/action.yml
+            .github/actions/rclone-s3-sync/action.yml
           sparse-checkout-cone-mode: false
 
-      - name: Mirror artifacts on remote server behind Teleport
-        uses: ./actions/.github/actions/teleport-local-copy
+      - name: Mirror artifacts in GCS
+        uses: ./actions/.github/actions/rclone-s3-sync
         with:
-          SRC: "/var/www/libks/public/${{ github.ref_name == 'release' && 'release' || 'unstable' }}/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}/${{ matrix.os }}-${{ matrix.version }}-${{ matrix.platform.name }}-public-${{ github.ref_name == 'release' && 'release' || 'unstable' }}-artifact.tar.gz"
-          DST: "/var/www/libks/fsa/${{ github.ref_name == 'release' && 'release' || 'unstable' }}/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}/${{ matrix.os }}-${{ matrix.version }}-${{ matrix.platform.name }}-fsa-${{ github.ref_name == 'release' && 'release' || 'unstable' }}-artifact.tar.gz"
-        env:
-          HOSTNAME: ${{ secrets.HOSTNAME }}
-          PROXY_URL: ${{ secrets.PROXY_URL }}
-          TOKEN: ${{ secrets.TELEPORT_TOKEN }}
-          USERNAME: ${{ secrets.USERNAME }}
+          SRC: "libks/public/${{ github.ref_name == 'release' && 'release' || 'unstable' }}/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}/${{ matrix.os }}-${{ matrix.version }}-${{ matrix.platform.name }}-public-${{ github.ref_name == 'release' && 'release' || 'unstable' }}-artifact.tar.gz"
+          DST: "libks/fsa/${{ github.ref_name == 'release' && 'release' || 'unstable' }}/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}/${{ matrix.os }}-${{ matrix.version }}-${{ matrix.platform.name }}-fsa-${{ github.ref_name == 'release' && 'release' || 'unstable' }}-artifact.tar.gz"
+          SYNC_TYPE: remote-to-remote
+          OPERATION: copyto
+          S3_PROVIDER: gcs-oidc
+          S3_BUCKET: gcs-prod-us-central1-ci-packages-1
+          GCS_WORKLOAD_IDENTITY_PROVIDER: projects/560294807735/locations/global/workloadIdentityPools/github/providers/infrastructure-lives
 
   meta:
     name: "Publish build data to meta-repo"
@@ -111,7 +112,7 @@ jobs:
       contents: read
     uses: signalwire/actions-template/.github/workflows/meta-repo-content.yml@main
     with:
-      META_CONTENT: "/var/www/libks/{fsa,public}/{release,unstable}/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}"
+      META_CONTENT: "gs://gcs-prod-us-central1-ci-packages-1/libks/{fsa,public}/{release,unstable}/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}"
       META_REPO: signalwire/bamboo_gha_trigger
       META_REPO_BRANCH: trigger/libks/${{ github.ref_name }}
     secrets:
