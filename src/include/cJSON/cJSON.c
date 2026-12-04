@@ -185,6 +185,26 @@ static void * CJSON_CDECL internal_realloc(void *pointer, size_t size)
 
 static internal_hooks global_hooks = { internal_malloc, internal_free, internal_realloc };
 
+/* libks local change: zero a buffer before releasing it, so printed JSON does not stay in
+ * freed memory. The stores go through a volatile pointer so they are not removed as dead stores. */
+static void wipe_and_free(const internal_hooks * const hooks, void *pointer, size_t size)
+{
+    volatile unsigned char *bytes = (volatile unsigned char*)pointer;
+    size_t i = 0;
+
+    if (pointer == NULL)
+    {
+        return;
+    }
+
+    for (i = 0; i < size; i++)
+    {
+        bytes[i] = 0;
+    }
+
+    hooks->deallocate(pointer);
+}
+
 static unsigned char* kJSON_strdup(const unsigned char* string, const internal_hooks * const hooks)
 {
     size_t length = 0;
@@ -481,7 +501,10 @@ typedef struct
     internal_hooks hooks;
 } printbuffer;
 
-/* realloc printbuffer if necessary to have at least "needed" bytes more */
+/* libks local change: defined before ensure(), which uses it */
+#define cjson_min(a, b) (((a) < (b)) ? (a) : (b))
+
+/* grow printbuffer if necessary to have at least "needed" bytes more */
 static unsigned char* ensure(printbuffer * const p, size_t needed)
 {
     unsigned char *newbuffer = NULL;
@@ -532,35 +555,20 @@ static unsigned char* ensure(printbuffer * const p, size_t needed)
         newsize = needed * 2;
     }
 
-    if (p->hooks.reallocate != NULL)
+    /* libks local change: always reallocate manually (no realloc), so the old buffer
+     * can be wiped before it is released */
+    newbuffer = (unsigned char*)p->hooks.allocate(newsize);
+    if (!newbuffer)
     {
-        /* reallocate with realloc if available */
-        newbuffer = (unsigned char*)p->hooks.reallocate(p->buffer, newsize);
-        if (newbuffer == NULL)
-        {
-            p->hooks.deallocate(p->buffer);
-            p->length = 0;
-            p->buffer = NULL;
+        wipe_and_free(&p->hooks, p->buffer, p->length);
+        p->length = 0;
+        p->buffer = NULL;
 
-            return NULL;
-        }
+        return NULL;
     }
-    else
-    {
-        /* otherwise reallocate manually */
-        newbuffer = (unsigned char*)p->hooks.allocate(newsize);
-        if (!newbuffer)
-        {
-            p->hooks.deallocate(p->buffer);
-            p->length = 0;
-            p->buffer = NULL;
 
-            return NULL;
-        }
-
-        memcpy(newbuffer, p->buffer, p->offset + 1);
-        p->hooks.deallocate(p->buffer);
-    }
+    memcpy(newbuffer, p->buffer, cjson_min(p->length, p->offset + 1));
+    wipe_and_free(&p->hooks, p->buffer, p->length);
     p->length = newsize;
     p->buffer = newbuffer;
 
@@ -1240,8 +1248,6 @@ CJSON_PUBLIC(kJSON *) kJSON_ParseWithLength(const char *value, size_t buffer_len
     return kJSON_ParseWithLengthOpts(value, buffer_length, 0, 0);
 }
 
-#define cjson_min(a, b) (((a) < (b)) ? (a) : (b))
-
 static unsigned char *print(const kJSON * const item, kJSON_bool format, const internal_hooks * const hooks)
 {
     static const size_t default_buffer_size = 256;
@@ -1267,36 +1273,27 @@ static unsigned char *print(const kJSON * const item, kJSON_bool format, const i
     }
     update_offset(buffer);
 
-    /* check if reallocate is available */
-    if (hooks->reallocate != NULL)
+    /* libks local change: always copy the JSON over to a new buffer (no realloc), so the
+     * work buffer can be wiped before it is released */
+    printed = (unsigned char*) hooks->allocate(buffer->offset + 1);
+    if (printed == NULL)
     {
-        printed = (unsigned char*) hooks->reallocate(buffer->buffer, buffer->offset + 1);
-        if (printed == NULL) {
-            goto fail;
-        }
-        buffer->buffer = NULL;
+        goto fail;
     }
-    else /* otherwise copy the JSON over to a new buffer */
-    {
-        printed = (unsigned char*) hooks->allocate(buffer->offset + 1);
-        if (printed == NULL)
-        {
-            goto fail;
-        }
-        memcpy(printed, buffer->buffer, cjson_min(buffer->length, buffer->offset + 1));
-        printed[buffer->offset] = '\0'; /* just to be sure */
+    memcpy(printed, buffer->buffer, cjson_min(buffer->length, buffer->offset + 1));
+    printed[buffer->offset] = '\0'; /* just to be sure */
 
-        /* free the buffer */
-        hooks->deallocate(buffer->buffer);
-        buffer->buffer = NULL;
-    }
+    /* wipe and free the buffer */
+    wipe_and_free(hooks, buffer->buffer, buffer->length);
+    buffer->buffer = NULL;
 
     return printed;
 
 fail:
     if (buffer->buffer != NULL)
     {
-        hooks->deallocate(buffer->buffer);
+        /* libks local change: wipe the JSON before releasing it */
+        wipe_and_free(hooks, buffer->buffer, buffer->length);
         buffer->buffer = NULL;
     }
 
@@ -1343,7 +1340,8 @@ CJSON_PUBLIC(char *) kJSON_PrintBuffered(const kJSON *item, int prebuffer, kJSON
 
     if (!print_value(item, &p))
     {
-        global_hooks.deallocate(p.buffer);
+        /* libks local change: wipe the partial JSON before releasing it (NULL if ensure() released it) */
+        wipe_and_free(&global_hooks, p.buffer, p.length);
         p.buffer = NULL;
         return NULL;
     }
