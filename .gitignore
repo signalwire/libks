@@ -34,6 +34,7 @@ tests/testacl
 tests/testrealloc
 tests/teststring
 tests/testjson
+tests/testjsonwipe
 tests/testhandle
 :w
 uninstall.cmake
