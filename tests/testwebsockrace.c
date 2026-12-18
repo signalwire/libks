@@ -1251,16 +1251,20 @@ static void race_ssl_info(const SSL *ssl, int where, int ret)
 }
 
 /* Fills the send buffer of a socket whose peer takes nothing, behind the back
- * of the kws that writes to it, until no more goes. No write of the kws is cut
- * by that, and its next one finds no room. What the bytes are does not matter:
- * the peer reads none of them. */
+ * of the kws that writes to it, until not a byte more goes. No write of the kws
+ * is cut by that, and its next one finds no room. What the bytes are does not
+ * matter: the peer reads none of them. */
 static int race_fill(ks_socket_t sock)
 {
 	static const char junk[16384];
 	int quiet = 0, sanity;
 
 	for (sanity = 100000; sanity > 0 && quiet < 20; sanity--) {
-		if (send(sock, junk, (int)sizeof(junk), 0) > 0) {
+		/* A single byte when the block does not go: a socket with a low-water
+		 * mark for sending, as on macOS, takes nothing of a send that does
+		 * not fit once it has less room than the mark, and a small record
+		 * would still fit. */
+		if (send(sock, junk, (int)sizeof(junk), 0) > 0 || send(sock, junk, 1, 0) > 0) {
 			quiet = 0;
 		} else {
 			quiet++;
@@ -1296,16 +1300,24 @@ static int race_close_frame_cut(SSL_CTX *server_ctx)
 		if (!race_seen_ssl || !race_fill(c.cl_sock)) {
 			diag("could not fill the client's send buffer");
 		} else {
+			BIO *wbio = SSL_get_wbio(race_seen_ssl);
+			uint64_t wrote = BIO_number_written(wbio);
 			ks_time_t started = ks_time_now();
 			int took_ms;
 
 			kws_close(c.kws, WS_NONE);
 			took_ms = (int)((ks_time_now() - started) / 1000);
+			wrote = BIO_number_written(wbio) - wrote;
 
 			/* SSL_shutdown() sets this as soon as it is called, whether its
 			 * close_notify goes out or not. */
 			if (!(passed = !(SSL_get_shutdown(race_seen_ssl) & SSL_SENT_SHUTDOWN))) {
-				diag("kws_close() went on to the TLS shutdown behind its close frame, and took %d ms", took_ms);
+				if (wrote) {
+					/* Then the close frame went out, and a TLS shutdown is in order. */
+					diag("the client's send buffer was not full: kws_close() wrote %lu bytes to the socket (%d ms)", (unsigned long)wrote, took_ms);
+				} else {
+					diag("kws_close() went on to the TLS shutdown behind its close frame, and took %d ms", took_ms);
+				}
 			}
 		}
 	}
