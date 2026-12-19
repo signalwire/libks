@@ -888,7 +888,7 @@ static int establish_logical_layer(kws_t *kws)
 	}
 }
 
-KS_DECLARE(ks_status_t) kws_init_ex(kws_t **kwsP, ks_socket_t sock, SSL_CTX *ssl_ctx, const char *client_data, kws_flag_t flags, ks_pool_t *pool, ks_json_t *params)
+static ks_status_t kws_init_req(kws_t **kwsP, ks_socket_t sock, SSL_CTX *ssl_ctx, char *req_uri, char *req_host, char *req_proto, kws_flag_t flags, ks_pool_t *pool, ks_json_t *params)
 {
 	kws_t *kws;
 
@@ -905,19 +905,10 @@ KS_DECLARE(ks_status_t) kws_init_ex(kws_t **kwsP, ks_socket_t sock, SSL_CTX *ssl
 		kws->block = WS_BLOCK;
 	}
 
-	if (client_data) {
-		char *p = NULL;
-		kws->req_uri = ks_pstrdup(pool, client_data);
-
-		if ((p = strchr(kws->req_uri, ':'))) {
-			*p++ = '\0';
-			kws->req_host = p;
-			if ((p = strchr(kws->req_host, ':'))) {
-				*p++ = '\0';
-				kws->req_proto = p;
-			}
-		}
-
+	if (req_uri) {
+		kws->req_uri = req_uri;
+		kws->req_host = req_host;
+		kws->req_proto = req_proto;
 		kws->type = KWS_CLIENT;
 	} else {
 		kws->type = KWS_SERVER;
@@ -1032,6 +1023,29 @@ KS_DECLARE(ks_status_t) kws_init_ex(kws_t **kwsP, ks_socket_t sock, SSL_CTX *ssl
 	*kwsP = NULL;
 
 	return KS_STATUS_FAIL;
+}
+
+KS_DECLARE(ks_status_t) kws_init_ex(kws_t **kwsP, ks_socket_t sock, SSL_CTX *ssl_ctx, const char *client_data, kws_flag_t flags, ks_pool_t *pool, ks_json_t *params)
+{
+	char *req_uri = NULL;
+	char *req_host = NULL;
+	char *req_proto = NULL;
+	char *p = NULL;
+
+	if (client_data) {
+		req_uri = ks_pstrdup(pool, client_data);
+
+		if ((p = strchr(req_uri, ':'))) {
+			*p++ = '\0';
+			req_host = p;
+			if ((p = strchr(req_host, ':'))) {
+				*p++ = '\0';
+				req_proto = p;
+			}
+		}
+	}
+
+	return kws_init_req(kwsP, sock, ssl_ctx, req_uri, req_host, req_proto, flags, pool, params);
 }
 
 KS_DECLARE(void) kws_set_init_callback(kws_t *kws, kws_init_callback_t callback)
@@ -1763,7 +1777,6 @@ KS_DECLARE(ks_status_t) kws_connect_ex(kws_t **kwsP, ks_json_t *params, kws_flag
 	const char *protocol = ks_json_get_object_string(params, "protocol", NULL);
 	const char *path = NULL;
 	char *p = NULL;
-	const char *client_data = NULL;
 	int destroy_ssl_ctx = 0;
 	ks_status_t status;
 
@@ -1806,22 +1819,16 @@ KS_DECLARE(ks_status_t) kws_connect_ex(kws_t **kwsP, ks_json_t *params, kws_flag
 
 		// if (*host == '[') // todo ipv6
 
-		if ((p = strchr(host, ':'))) {
-			*p++ = '\0';
-			if (p) {
-				port = (ks_port_t)atoi(p);
-			}
-		} else {
-			p = (char *)host;
-		}
-
-		p = strchr(p, '/');
-
-		if (p) {
+		if ((p = strchr(host, '/'))) {
 			path = ks_pstrdup(pool, p);
 			*p = '\0';
 		} else {
 			path = "/";
+		}
+
+		if ((p = strchr(host, ':'))) {
+			*p++ = '\0';
+			port = (ks_port_t)atoi(p);
 		}
 	}
 
@@ -1837,13 +1844,7 @@ KS_DECLARE(ks_status_t) kws_connect_ex(kws_t **kwsP, ks_json_t *params, kws_flag
 
 	cl_sock = ks_socket_connect_ex(SOCK_STREAM, IPPROTO_TCP, &addr, timeout_ms);
 
-	if (protocol) {
-		client_data = ks_psprintf(pool, "%s:%s:%s", path, host, protocol);
-	} else {
-		client_data = ks_psprintf(pool, "%s:%s", path, host);
-	}
-
-	if (kws_init_ex(kwsP, cl_sock, ssl_ctx, client_data, flags, pool, params) != KS_STATUS_SUCCESS) {
+	if (kws_init_req(kwsP, cl_sock, ssl_ctx, ks_pstrdup(pool, path), ks_pstrdup(pool, host), ks_pstrdup(pool, protocol), flags, pool, params) != KS_STATUS_SUCCESS) {
 		status = KS_STATUS_FAIL;
 		goto err;
 	}
