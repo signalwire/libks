@@ -51,6 +51,8 @@
  * And a write that had to wait for the peer, on a kws whose calls block, went
  * out whole: it returns the frame's length, not the error it waited on.
  * And a close ends on a peer that goes on sending and never answers it.
+ * A kws left with a cut frame can only be closed, and a thread that only reads
+ * is told: kws_wait_sock() reports an error and kws_read_frame() fails.
  */
 
 #include "libks/ks.h"
@@ -1126,6 +1128,55 @@ static int race_write_after_cut(SSL_CTX *server_ctx, SSL_CTX *client_ctx)
 	return passed;
 }
 
+/* A kws with a frame that was cut can only be closed. The thread that wrote
+ * knows, its write failed. A thread that only reads has to be told, and not
+ * only when the peer sends something: kws_wait_sock() reports an error, and
+ * kws_read_frame() fails and closes. The client here writes until a write is
+ * given up, to a server that takes nothing and sends nothing. */
+static int race_read_after_cut(SSL_CTX *server_ctx, SSL_CTX *client_ctx)
+{
+	struct race_conn c;
+	int passed = 0;
+
+	/* A kws that does not block: its writes give up after 0.2 s, and a read
+	 * with nothing to read comes back at once, with -2. */
+	if (race_open(&c, race_deaf_server_thread, server_ctx, client_ctx, KWS_NONE, NULL)) {
+		const ks_ssize_t whole = (ks_ssize_t)sizeof(race_big_frame);
+		kws_opcode_t oc = WSOC_INVALID;
+		uint8_t *data = NULL;
+		int writes = 0, flags, sanity;
+		ks_ssize_t r;
+
+		/* The TLS handshake first, as in race_write_after_cut(). */
+		for (sanity = 500; sanity > 0 && !writes; sanity--) {
+			if (kws_write_frame(c.kws, WSOC_BINARY, race_big_frame, sizeof(race_big_frame)) == whole) {
+				writes++;
+			} else {
+				kws_wait_sock(c.kws, 20, KS_POLL_READ);
+				kws_read_frame(c.kws, &oc, &data);
+			}
+		}
+
+		while (writes > 0 && writes < 100000 &&
+			kws_write_frame(c.kws, WSOC_BINARY, race_big_frame, sizeof(race_big_frame)) == whole) {
+			writes++;
+		}
+
+		flags = kws_wait_sock(c.kws, 0, KS_POLL_READ | KS_POLL_ERROR);
+		r = kws_read_frame(c.kws, &oc, &data);
+
+		if (!writes || writes == 100000) {
+			diag("no write was given up (%d frames written)", writes);
+		} else if (!(passed = ((flags & KS_POLL_ERROR) && r <= 0 && r != -2))) {
+			diag("after a write that was cut kws_wait_sock() returned %d and kws_read_frame() %ld", flags, (long)r);
+		}
+	}
+
+	race_shut(&c);
+
+	return passed;
+}
+
 /* With SSL_MODE_ENABLE_PARTIAL_WRITE, which the caller may set on its SSL_CTX
  * or in the init callback, SSL_write() returns after each record. A frame of
  * more records than a write has tries is given up with all of its tries
@@ -1458,7 +1509,7 @@ int main(void)
 
 	ks_init();
 
-	plan(16);
+	plan(17);
 
 	memset(race_frame, 'm', sizeof(race_frame));
 	memset(race_big_frame, 'b', sizeof(race_big_frame));
@@ -1522,6 +1573,8 @@ int main(void)
 
 	took_ms = tls ? race_close_peer_sending(server_ctx) : -1;
 	ok(took_ms >= 0 && took_ms < 2000, "kws_close() does not wait for a peer that goes on sending (%d ms)", took_ms);
+
+	ok(tls && race_read_after_cut(server_ctx, client_ctx), "kws_wait_sock() reports an error and kws_read_frame() fails after a frame that was cut");
 
 	if (server_ctx) SSL_CTX_free(server_ctx);
 	if (client_ctx) SSL_CTX_free(client_ctx);

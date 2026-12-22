@@ -110,7 +110,8 @@ typedef void (*kws_init_callback_t)(kws_t *kws, SSL* ssl);
  * then it is cut, and the socket is closed without a close frame behind it.
  * A write that fails part-way cuts its frame the same way. Nothing can follow
  * a cut frame: kws_write_frame() fails from then on, and the kws can only be
- * closed.
+ * closed. A thread that only reads learns of it: kws_wait_sock() returns
+ * KS_POLL_ERROR, and kws_read_frame() fails and closes the kws.
  * One thread reads at a time, and kws_destroy() still needs every other thread
  * done with the kws. */
 

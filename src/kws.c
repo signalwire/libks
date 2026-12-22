@@ -112,10 +112,12 @@ struct kws_s {
 	/* kws_raw_write() gave a write up part-way. Some of it is on the wire, or
 	 * the SSL object holds a record of it. Nothing can follow it, and it stays
 	 * set: kws_write_frame() fails, and kws_close() sends no close frame and no
-	 * TLS shutdown behind it. With TLS another write does not get rid of that
-	 * record. Every frame is built in write_buffer, so OpenSSL takes the next
-	 * SSL_write() for a retry of the one it holds: it sends the old record and
-	 * counts as many bytes of the new frame as sent. */
+	 * TLS shutdown behind it. Reads fail too, and kws_wait_sock() reports an
+	 * error, so a thread that only reads finds out and closes. With TLS another
+	 * write does not get rid of that record. Every frame is built in
+	 * write_buffer, so OpenSSL takes the next SSL_write() for a retry of the one
+	 * it holds: it sends the old record and counts as many bytes of the new
+	 * frame as sent. */
 	int write_cut;
 
 	/* Reads and writes block until they are done, as on a blocking socket (what
@@ -244,10 +246,12 @@ static int kws_write_retry_ms(kws_t *kws, int sanity, int closing)
  * is closed, its number may belong to another socket by now. And not once a
  * close has begun, unless this is the closing thread (closer): the TLS shutdown
  * in kws_close() reads the connection itself, and a thread reading alongside it
- * would get a stream with pieces missing and take it for whole frames. */
+ * would get a stream with pieces missing and take it for whole frames. Nor once
+ * a write was cut: the kws can only be closed then, and the read that fails is
+ * how a thread that only reads comes to close it. */
 static int kws_may_read(kws_t *kws, int closer)
 {
-	return kws->sock != KS_SOCK_INVALID && (closer || !(kws->down || kws->closing));
+	return kws->sock != KS_SOCK_INVALID && (closer || !(kws->down || kws->closing || kws->write_cut));
 }
 
 /* What blocking mode waits for after an SSL call that could not finish. */
@@ -1281,10 +1285,11 @@ KS_DECLARE(ks_status_t) kws_init_ex(kws_t **kwsP, ks_socket_t sock, SSL_CTX *ssl
 	ks_socket_common_setup(sock);
 
 	{
-		/* Optional bound on the TLS + WS-upgrade handshake. The socket is
-		 * blocking by default, so without this a stalled upgrade (peer
-		 * completes the TCP+TLS but never returns the HTTP 101) hangs here
-		 * forever -- kws_connect's timeout only covers the TCP connect, not
+		/* Optional bound on the TLS + WS-upgrade handshake. The socket does
+		 * not block (ks_socket_common_setup()): a kws that blocks retries, and
+		 * without this a stalled upgrade (peer completes the TCP+TLS but never
+		 * returns the HTTP 101) keeps kws_init_ex() here for as long as the
+		 * retries last -- kws_connect's timeout only covers the TCP connect, not
 		 * the handshake reads. When the caller passes "ws_handshake_timeout_ms"
 		 * in params we drive the same resumable handshake state machine that
 		 * kws_read_frame re-drives, but non-blocking against a wall-clock
@@ -2276,17 +2281,22 @@ KS_DECLARE(int) kws_wait_sock(kws_t *kws, uint32_t ms, ks_poll_t flags)
 {
 	ks_socket_t sock;
 	int ssl_pending = 0;
+	int cut;
 
 	/* SSL_pending() touches the SSL object another thread may be writing with.
 	 * The wait itself is outside io_mutex. */
 	kws_io_lock(kws);
 	sock = kws->sock;
+	cut = kws->write_cut;
 	if (sock != KS_SOCK_INVALID && (flags & KS_POLL_READ) && kws->ssl) {
 		ssl_pending = SSL_pending(kws->ssl) > 0;
 	}
 	kws_io_unlock(kws);
 
-	if (sock == KS_SOCK_INVALID) return KS_POLL_ERROR;
+	/* Closed, or left with a write that was cut and only to be closed: there
+	 * is nothing to wait for. A thread that waits to read learns it here, and
+	 * need not have anything from the peer for it. */
+	if (sock == KS_SOCK_INVALID || cut) return KS_POLL_ERROR;
 
 	/* Bytes already taken off the socket into our own buffers (handshake
 	 * leftovers, the rest of a TLS record) are readable now. They answer for READ
