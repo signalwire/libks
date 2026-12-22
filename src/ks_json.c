@@ -211,11 +211,24 @@ KS_DECLARE(void) ks_json_delete_item_from_object(ks_json_t *obj, const char *key
 	kJSON_DeleteItemFromObject(obj, key);
 }
 
+/* Swap the keys of two items, with their constant key flags */
+static void swap_keys(ks_json_t *a, ks_json_t *b)
+{
+	char *key = a->string;
+	int a_const = a->type & kJSON_StringIsConst;
+
+	a->string = b->string;
+	a->type = (a->type & ~kJSON_StringIsConst) | (b->type & kJSON_StringIsConst);
+	b->string = key;
+	b->type = (b->type & ~kJSON_StringIsConst) | a_const;
+}
+
 /* Unlike kJSON_ReplaceItemViaPointer(), which leaves the replacement's key as it is, the replacement takes over the replaced item's key */
 KS_DECLARE(ks_bool_t) ks_json_replace_item(ks_json_t *parent, ks_json_t **item, ks_json_t *replacement)
 {
 	ks_json_t *old;
-	char *key = NULL;
+	ks_bool_t swap;
+	char *copy = NULL;
 
 	if (!item || !*item) {
 		return KS_FALSE;
@@ -223,31 +236,39 @@ KS_DECLARE(ks_bool_t) ks_json_replace_item(ks_json_t *parent, ks_json_t **item, 
 
 	old = *item;
 
-	/* Object children carry their key over; array children have none, so the replacement keeps its own */
-	if (replacement != old && old->string) {
+	/* Object children carry their key over: the keys are swapped, so the replacement's own key goes with the replaced item,
+	 * which kJSON_ReplaceItemViaPointer() deletes (wiped). The replaced item's constant key is copied, so the replacement
+	 * owns its key. Array children have none, so the replacement keeps its own. */
+	swap = (replacement && replacement != old && old->string) ? KS_TRUE : KS_FALSE;
+	if (swap && (old->type & kJSON_StringIsConst)) {
 		size_t len = strlen(old->string) + 1;
 
-		if (!(key = kJSON_malloc(len))) {
+		if (!(copy = kJSON_malloc(len))) {
 			return KS_FALSE;
 		}
 
-		memcpy(key, old->string, len);
+		memcpy(copy, old->string, len);
+	}
+
+	if (swap) {
+		swap_keys(old, replacement);
 	}
 
 	if (!kJSON_ReplaceItemViaPointer(parent, old, replacement)) {
-		if (key) {
-			kJSON_free(key);
+		if (swap) {
+			swap_keys(old, replacement);
+		}
+
+		if (copy) {
+			/* not wiped: the copy holds the same bytes as the caller's constant key, which stays live */
+			kJSON_free(copy);
 		}
 
 		return KS_FALSE;
 	}
 
-	if (key) {
-		if (replacement->string && !(replacement->type & kJSON_StringIsConst)) {
-			kJSON_free(replacement->string);
-		}
-
-		replacement->string = key;
+	if (copy) {
+		replacement->string = copy;
 		replacement->type &= ~kJSON_StringIsConst;
 	}
 

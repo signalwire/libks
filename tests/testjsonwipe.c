@@ -21,19 +21,27 @@
  */
 
 /*
- * The kJSON print functions must wipe every heap block that holds printed
- * JSON before they release it (libks local change in the bundled cJSON).
+ * The bundled cJSON must wipe every heap block that holds printed JSON, a
+ * key or value string of a tree, a number's text or an item before it
+ * releases it (libks local change).
  *
  * The test compiles cJSON.c itself to reach the static global_hooks and
  * install its own allocator. It defines what libks2 gets as private
- * definitions. libks2 keeps its kJSON_* symbols hidden, so the copy compiled
- * here does not clash with it; in a KS_STATIC build hiding does not keep
- * them apart, but the test calls no libks2 function, so the archive adds no
- * second copy.
+ * definitions (CJSON_HIDE_SYMBOLS, CJSON_NESTING_LIMIT). libks2 keeps its
+ * kJSON_* symbols hidden, so the copy compiled here does not clash with it.
+ *
+ * The test also compiles ks_json.c, so the ks_json_* functions it calls run
+ * on that copy; KS_DECLARE_STATIC keeps KS_DECLARE from marking the copies
+ * dllimport on Windows. The ks_json_* functions defined here take precedence
+ * over libks2's. In a KS_STATIC build hiding does not keep the copies apart,
+ * but an archive member is linked only for a symbol still undefined, and
+ * every symbol of cJSON.c and ks_json.c is defined here.
  */
 #define CJSON_HIDE_SYMBOLS 1
 #define CJSON_NESTING_LIMIT 64
 #include "../src/include/cJSON/cJSON.c"
+#define KS_DECLARE_STATIC 1
+#include "../src/ks_json.c"
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -43,6 +51,8 @@
 
 #define SECRET "user:s3cret-Pa55"
 #define SECRET_URL "https://" SECRET "@example.com/hook"
+#define SECRET_KEY "api-key-s3cret"
+#define SECRET_NUMBER "4111111111111111"
 /* longer than the 256 byte work buffer of print(): the buffer grows once */
 #define PAD_LENGTH 600
 
@@ -55,7 +65,7 @@ typedef union block_header {
 	void *align_pointer;
 } block_header;
 
-/* Checks and failure injection are on only around a kJSON_Print* call. */
+/* Checks and failure injection are on only between arm() and disarm(), around the call under test. */
 static int armed;
 /* fail the Nth allocate or reallocate call while armed (0: never) */
 static int fail_at;
@@ -106,6 +116,8 @@ static void *raw_alloc(size_t size)
 	}
 
 	header->size = size;
+	/* a byte the code never writes is not zero by chance */
+	memset(header + 1, 0xA5, size);
 	return header + 1;
 }
 
@@ -177,7 +189,7 @@ static void install_hooks(int moving_realloc)
 	}
 }
 
-static void begin_print(int fail_at_call)
+static void arm(int fail_at_call)
 {
 	fail_at = fail_at_call;
 	alloc_calls = 0;
@@ -188,9 +200,77 @@ static void begin_print(int fail_at_call)
 	armed = 1;
 }
 
-static void end_print(void)
+static void disarm(void)
 {
 	armed = 0;
+}
+
+/* no byte other than zero after the first NUL of a string, up to the end of its test block */
+static int tail_is_zero(const char *string)
+{
+	const block_header *header = (const block_header *)string - 1;
+	size_t length = strlen(string) + 1;
+
+	return length <= header->size && block_is_zero((const unsigned char *)string + length, header->size - length);
+}
+
+/* tail_is_zero() for every key and value string of a tree */
+static int tree_tails_zero(const kJSON *item)
+{
+	for (; item != NULL; item = item->next) {
+		if (item->string != NULL && !tail_is_zero(item->string)) {
+			return 0;
+		}
+		if (item->valuestring != NULL && !tail_is_zero(item->valuestring)) {
+			return 0;
+		}
+		if (!tree_tails_zero(item->child)) {
+			return 0;
+		}
+	}
+
+	return 1;
+}
+
+/* a string item that owns its key, as an item detached from an object does */
+static kJSON *keyed_string(const char *key, const char *value)
+{
+	kJSON *item = kJSON_CreateString(value);
+
+	if (item == NULL) {
+		BAIL_OUT("kJSON_CreateString failed");
+	}
+
+	item->string = (char *)kJSON_strdup((const unsigned char *)key, &global_hooks);
+	if (item->string == NULL) {
+		BAIL_OUT("kJSON_strdup failed");
+	}
+
+	return item;
+}
+
+static kJSON *parse_or_bail(const char *json)
+{
+	kJSON *item = kJSON_Parse(json);
+
+	if (item == NULL) {
+		BAIL_OUT("kJSON_Parse failed");
+	}
+
+	return item;
+}
+
+/* {"name":"old"}, *old set to its member */
+static kJSON *object_with_member(kJSON **old)
+{
+	kJSON *object = kJSON_CreateObject();
+
+	if (object == NULL || kJSON_AddStringToObject(object, "name", "old") == NULL) {
+		BAIL_OUT("creating {\"name\":\"old\"} failed");
+	}
+
+	*old = object->child;
+	return object;
 }
 
 /* {"url": SECRET_URL, "pad": pad}, with an item of invalid type after them if asked */
@@ -227,9 +307,9 @@ static void test_print_growth(const char *mode, kJSON_bool format)
 	const char *name = format ? "kJSON_Print" : "kJSON_PrintUnformatted";
 	char *out;
 
-	begin_print(0);
+	arm(0);
 	out = format ? kJSON_Print(root) : kJSON_PrintUnformatted(root);
-	end_print();
+	disarm();
 
 	is(out, format ? expected_formatted : expected_unformatted, "%s, %s: output unchanged (control)", mode, name);
 	ok(out != NULL && strstr(out, SECRET) != NULL, "%s, %s: printed text holds the secret (control)", mode, name);
@@ -248,9 +328,9 @@ static void test_print_grow_failure(const char *mode)
 	kJSON *root = secret_tree(0);
 	char *out;
 
-	begin_print(2);
+	arm(2);
 	out = kJSON_PrintUnformatted(root);
-	end_print();
+	disarm();
 
 	ok(out == NULL, "%s, growth allocation fails: print fails (control)", mode);
 	ok(fired, "%s, growth allocation fails: injected failure fired (control)", mode);
@@ -268,9 +348,9 @@ static void test_print_final_copy_failure(const char *mode)
 	kJSON *root = secret_tree(0);
 	char *out;
 
-	begin_print(3);
+	arm(3);
 	out = kJSON_PrintUnformatted(root);
-	end_print();
+	disarm();
 
 	ok(out == NULL, "%s, final copy fails: print fails (control)", mode);
 	ok(fired && alloc_calls == 3, "%s, final copy fails: injected failure fired on the last call, %d calls (control)", mode, alloc_calls);
@@ -287,9 +367,9 @@ static void test_print_invalid_item(const char *mode)
 	kJSON *root = secret_tree(1);
 	char *out;
 
-	begin_print(0);
+	arm(0);
 	out = kJSON_PrintUnformatted(root);
-	end_print();
+	disarm();
 
 	ok(out == NULL, "%s, invalid item: print fails (control)", mode);
 	ok(releases >= 2, "%s, invalid item: %d releases (control)", mode, releases);
@@ -304,9 +384,9 @@ static void test_print_buffered_invalid_item(const char *mode)
 	kJSON *root = secret_tree(1);
 	char *out;
 
-	begin_print(0);
+	arm(0);
 	out = kJSON_PrintBuffered(root, 128, false);
-	end_print();
+	disarm();
 
 	ok(out == NULL, "%s, kJSON_PrintBuffered invalid item: print fails (control)", mode);
 	ok(releases >= 2, "%s, kJSON_PrintBuffered invalid item: %d releases (control)", mode, releases);
@@ -323,9 +403,9 @@ static void test_print_buffered_grow_failure(const char *mode)
 	kJSON *root = secret_tree(0);
 	char *out;
 
-	begin_print(2);
+	arm(2);
 	out = kJSON_PrintBuffered(root, 128, false);
-	end_print();
+	disarm();
 
 	ok(out == NULL, "%s, kJSON_PrintBuffered growth allocation fails: print fails (control)", mode);
 	ok(fired, "%s, kJSON_PrintBuffered growth allocation fails: injected failure fired (control)", mode);
@@ -348,9 +428,9 @@ static void test_print_buffered_prebuffer_zero(const char *mode)
 	kJSON *root = secret_tree(0);
 	char *out;
 
-	begin_print(0);
+	arm(0);
 	out = kJSON_PrintBuffered(root, 0, false);
-	end_print();
+	disarm();
 
 	is(out, expected_unformatted, "%s, kJSON_PrintBuffered prebuffer 0: output unchanged (control)", mode);
 	ok(releases >= 2, "%s, kJSON_PrintBuffered prebuffer 0: %d releases (control)", mode, releases);
@@ -359,6 +439,607 @@ static void test_print_buffered_prebuffer_zero(const char *mode)
 
 	test_free(out);
 	kJSON_Delete(root);
+}
+
+/*
+ * Nested objects and arrays with a secret key, secret values and a number.
+ * A parsed string's block is at least one byte larger than the string (its
+ * size counts the opening quote); \u escapes in a key and a value make
+ * theirs larger still.
+ */
+static const char parsed_tree_json[] = "{\"" SECRET_KEY "\":\"" SECRET "\",\"nested\":{\"list\":[\"" SECRET "\","
+	SECRET_NUMBER ",{\"k\\u00e9y\":\"" SECRET "\\u00e9\\ud83d\\ude00\"}]}}";
+
+static void test_delete_parsed_tree(const char *mode)
+{
+	kJSON *root = parse_or_bail(parsed_tree_json);
+
+	ok(tree_tails_zero(root), "%s, parsed tree: no string block holds a byte after the string's NUL", mode);
+
+	arm(0);
+	kJSON_Delete(root);
+	disarm();
+
+	/* 8 items, 4 keys and 3 values */
+	ok(releases == 15, "%s, kJSON_Delete parsed tree: %d releases (control)", mode, releases);
+	ok(nonzero_releases == 0, "%s, kJSON_Delete parsed tree: keys, values and items wiped before release (%d not)",
+	   mode, nonzero_releases);
+}
+
+static void test_delete_number_item(const char *mode)
+{
+	kJSON *number = kJSON_CreateNumber(4111111111111111.0);
+
+	if (number == NULL) {
+		BAIL_OUT("kJSON_CreateNumber failed");
+	}
+
+	arm(0);
+	kJSON_Delete(number);
+	disarm();
+
+	ok(releases == 1, "%s, kJSON_Delete number: %d releases (control)", mode, releases);
+	ok(nonzero_releases == 0, "%s, kJSON_Delete number: item with its number value wiped before release", mode);
+}
+
+/* a reference value and a constant key are not the tree's: they are left as they are and not released */
+static void test_delete_reference_and_const_key(const char *mode)
+{
+	/* writable, so a write shows in the comparison instead of crashing */
+	static char reference_value[] = SECRET;
+	static char const_key[] = SECRET_KEY;
+	kJSON *object = kJSON_CreateObject();
+	kJSON *reference = kJSON_CreateStringReference(reference_value);
+
+	if (object == NULL || reference == NULL || !kJSON_AddItemToObjectCS(object, const_key, reference)) {
+		BAIL_OUT("creating the reference member failed");
+	}
+
+	arm(0);
+	kJSON_Delete(object);
+	disarm();
+
+	ok(releases == 2, "%s, kJSON_Delete reference and constant key: only the 2 items released, %d releases (control)",
+	   mode, releases);
+	ok(strcmp(reference_value, SECRET) == 0 && strcmp(const_key, SECRET_KEY) == 0,
+	   "%s, kJSON_Delete reference and constant key: both left intact (control)", mode);
+	ok(nonzero_releases == 0, "%s, kJSON_Delete reference and constant key: items wiped before release (%d not)",
+	   mode, nonzero_releases);
+}
+
+/* \u0000 ends the parsed string early: the rest of the secret follows the NUL in the block */
+static void test_parse_embedded_nul(const char *mode)
+{
+	kJSON *item = parse_or_bail("\"a\\u0000" SECRET "\"");
+
+	ok(item->valuestring != NULL && strcmp(item->valuestring, "a") == 0,
+	   "%s, \\u0000 in a string: value is \"a\" (control)", mode);
+	ok(item->valuestring != NULL && tail_is_zero(item->valuestring), "%s, \\u0000 in a string: no byte after the NUL",
+	   mode);
+
+	arm(0);
+	kJSON_Delete(item);
+	disarm();
+
+	ok(releases == 2, "%s, \\u0000 in a string, kJSON_Delete: %d releases (control)", mode, releases);
+	ok(nonzero_releases == 0, "%s, \\u0000 in a string, kJSON_Delete: value and item wiped before release (%d not)",
+	   mode, nonzero_releases);
+}
+
+/* parse_string() fails on the invalid escape after it unescaped the secret */
+static void test_parse_string_failure(const char *mode)
+{
+	kJSON *item;
+
+	arm(0);
+	item = kJSON_Parse("\"" SECRET "\\x\"");
+	disarm();
+
+	ok(item == NULL, "%s, invalid escape after a secret: parse fails (control)", mode);
+	/* the partly unescaped string and the root item */
+	ok(releases == 2, "%s, invalid escape after a secret: %d releases (control)", mode, releases);
+	ok(nonzero_releases == 0, "%s, invalid escape after a secret: string wiped before release (%d not)",
+	   mode, nonzero_releases);
+
+	kJSON_Delete(item);
+}
+
+/* the object fails after a complete secret member: the partial tree is deleted */
+static void test_parse_object_failure(const char *mode)
+{
+	kJSON *item;
+
+	arm(0);
+	item = kJSON_Parse("{\"" SECRET_KEY "\":\"" SECRET "\",\"next\":}");
+	disarm();
+
+	ok(item == NULL, "%s, object fails after a secret member: parse fails (control)", mode);
+	/* the root, 2 members, their 2 keys and the secret value */
+	ok(releases == 6, "%s, object fails after a secret member: %d releases (control)", mode, releases);
+	ok(nonzero_releases == 0, "%s, object fails after a secret member: partial tree wiped before release (%d not)",
+	   mode, nonzero_releases);
+
+	kJSON_Delete(item);
+}
+
+/* parse_number() copies the number's text into a temporary block, on success and on a parse error */
+static void test_parse_number(const char *mode, const char *json, int valid)
+{
+	kJSON *item;
+
+	arm(0);
+	item = kJSON_Parse(json);
+	disarm();
+
+	if (valid) {
+		ok(item != NULL && item->valuedouble == 4111111111111111.0, "%s, number %s: parsed (control)", mode, json);
+		ok(releases == 1, "%s, number %s: the text released, %d releases (control)", mode, json, releases);
+	} else {
+		ok(item == NULL, "%s, number %s: parse fails (control)", mode, json);
+		ok(releases == 2, "%s, number %s: the text and the root item released, %d releases (control)",
+		   mode, json, releases);
+	}
+	ok(nonzero_releases == 0, "%s, number %s: text wiped before release (%d not)", mode, json, nonzero_releases);
+
+	kJSON_Delete(item);
+}
+
+static void test_set_valuestring_longer(const char *mode)
+{
+	kJSON *item = kJSON_CreateString(SECRET);
+	char *value;
+
+	if (item == NULL) {
+		BAIL_OUT("kJSON_CreateString failed");
+	}
+
+	arm(0);
+	value = kJSON_SetValuestring(item, SECRET "-and-a-longer-one");
+	disarm();
+
+	ok(value != NULL && strcmp(item->valuestring, SECRET "-and-a-longer-one") == 0,
+	   "%s, kJSON_SetValuestring longer: value set (control)", mode);
+	ok(releases == 1, "%s, kJSON_SetValuestring longer: %d releases (control)", mode, releases);
+	ok(nonzero_releases == 0, "%s, kJSON_SetValuestring longer: old value wiped before release", mode);
+
+	kJSON_Delete(item);
+}
+
+/* a shorter value is copied over the old one in place */
+static void test_set_valuestring_shorter(const char *mode)
+{
+	kJSON *item = kJSON_CreateString(SECRET);
+	char *value;
+
+	if (item == NULL) {
+		BAIL_OUT("kJSON_CreateString failed");
+	}
+
+	value = kJSON_SetValuestring(item, "x");
+
+	ok(value != NULL && strcmp(item->valuestring, "x") == 0, "%s, kJSON_SetValuestring shorter: value set (control)",
+	   mode);
+	ok(tail_is_zero(item->valuestring), "%s, kJSON_SetValuestring shorter: no byte of the old value after the NUL",
+	   mode);
+
+	arm(0);
+	kJSON_Delete(item);
+	disarm();
+
+	ok(releases == 2, "%s, kJSON_SetValuestring shorter, kJSON_Delete: %d releases (control)", mode, releases);
+	ok(nonzero_releases == 0,
+	   "%s, kJSON_SetValuestring shorter, kJSON_Delete: value and item wiped before release (%d not)",
+	   mode, nonzero_releases);
+}
+
+static void test_add_item_previous_key(const char *mode)
+{
+	kJSON *object = kJSON_CreateObject();
+	kJSON *item = keyed_string(SECRET_KEY, "value");
+	kJSON_bool added;
+
+	if (object == NULL) {
+		BAIL_OUT("kJSON_CreateObject failed");
+	}
+
+	arm(0);
+	added = kJSON_AddItemToObject(object, "name", item);
+	disarm();
+
+	ok(added && strcmp(item->string, "name") == 0, "%s, kJSON_AddItemToObject keyed item: new key set (control)", mode);
+	ok(releases == 1, "%s, kJSON_AddItemToObject keyed item: %d releases (control)", mode, releases);
+	ok(nonzero_releases == 0, "%s, kJSON_AddItemToObject keyed item: previous key wiped before release", mode);
+
+	if (!added) {
+		kJSON_Delete(item);
+	}
+	kJSON_Delete(object);
+}
+
+static void test_replace_item_in_object_previous_key(const char *mode)
+{
+	kJSON *old;
+	kJSON *object = object_with_member(&old);
+	kJSON *replacement = keyed_string(SECRET_KEY, "new");
+	kJSON_bool replaced;
+
+	arm(0);
+	replaced = kJSON_ReplaceItemInObject(object, "name", replacement);
+	disarm();
+
+	ok(replaced && object->child == replacement && strcmp(replacement->string, "name") == 0,
+	   "%s, kJSON_ReplaceItemInObject: replacement in place with the key (control)", mode);
+	/* the replacement's previous key, the replaced item, its key and value */
+	ok(releases == 4, "%s, kJSON_ReplaceItemInObject: %d releases (control)", mode, releases);
+	ok(nonzero_releases == 0,
+	   "%s, kJSON_ReplaceItemInObject: previous key and replaced item wiped before release (%d not)",
+	   mode, nonzero_releases);
+
+	if (!replaced) {
+		kJSON_Delete(replacement);
+	}
+	kJSON_Delete(object);
+}
+
+/* the last allocation of kJSON_Duplicate fails: the copy so far, secrets included, is deleted */
+static void test_duplicate_failure(const char *mode)
+{
+	kJSON *tree = parse_or_bail("{\"" SECRET_KEY "\":\"" SECRET "\",\"nested\":{\"" SECRET_KEY "\":\"" SECRET "\"}}");
+	kJSON *copy;
+	int calls;
+
+	arm(0);
+	copy = kJSON_Duplicate(tree, true);
+	disarm();
+	calls = alloc_calls;
+	ok(copy != NULL && calls > 1, "%s, kJSON_Duplicate: copies with %d allocations (control)", mode, calls);
+	kJSON_Delete(copy);
+
+	arm(calls);
+	copy = kJSON_Duplicate(tree, true);
+	disarm();
+
+	ok(copy == NULL && fired, "%s, kJSON_Duplicate last allocation fails: copy fails (control)", mode);
+	ok(releases == calls - 1, "%s, kJSON_Duplicate last allocation fails: %d releases of %d blocks (control)",
+	   mode, releases, calls - 1);
+	ok(nonzero_releases == 0, "%s, kJSON_Duplicate last allocation fails: partial copy wiped before release (%d not)",
+	   mode, nonzero_releases);
+
+	kJSON_Delete(copy);
+	kJSON_Delete(tree);
+}
+
+/* ks_json_replace_item: the replacement takes over the key, its own key goes with the replaced item */
+static void test_replace_item(const char *mode)
+{
+	kJSON *old;
+	kJSON *parent = object_with_member(&old);
+	kJSON *replacement = keyed_string(SECRET_KEY, "new");
+	kJSON *item = old;
+	ks_bool_t replaced;
+
+	arm(0);
+	replaced = ks_json_replace_item(parent, &item, replacement);
+	disarm();
+
+	ok(replaced == KS_TRUE && item == NULL && parent->child == replacement,
+	   "%s, ks_json_replace_item: replacement in place (control)", mode);
+	ok(replacement->string != NULL && strcmp(replacement->string, "name") == 0 &&
+	   !(replacement->type & kJSON_StringIsConst),
+	   "%s, ks_json_replace_item: replacement carries the replaced item's key (control)", mode);
+	ok(alloc_calls == 0, "%s, ks_json_replace_item: no allocation (%d)", mode, alloc_calls);
+	/* the replaced item, its value and the replacement's previous key */
+	ok(releases == 3, "%s, ks_json_replace_item: %d releases", mode, releases);
+	ok(nonzero_releases == 0, "%s, ks_json_replace_item: previous key and replaced item wiped before release (%d not)",
+	   mode, nonzero_releases);
+
+	if (replaced != KS_TRUE) {
+		kJSON_Delete(replacement);
+	}
+	kJSON_Delete(parent);
+}
+
+/* {const_key:"old"}, with the key added as a constant (not owned by the tree); *old set to its member */
+static kJSON *object_with_const_member(char *const_key, kJSON **old)
+{
+	kJSON *object = kJSON_CreateObject();
+	kJSON *member = kJSON_CreateString("old");
+
+	if (object == NULL || member == NULL || !kJSON_AddItemToObjectCS(object, const_key, member)) {
+		BAIL_OUT("creating the constant key member failed");
+	}
+
+	*old = member;
+	return object;
+}
+
+/* the replaced item's key is constant: the replacement gets its own copy of the key, without the flag */
+static void test_replace_item_const_key(const char *mode)
+{
+	/* writable, so a write shows in the comparison instead of crashing */
+	static char const_name[] = "name";
+	kJSON *old;
+	kJSON *parent = object_with_const_member(const_name, &old);
+	kJSON *replacement = keyed_string(SECRET_KEY, "new");
+	kJSON *item = old;
+	ks_bool_t replaced;
+
+	arm(0);
+	replaced = ks_json_replace_item(parent, &item, replacement);
+	disarm();
+
+	ok(replaced == KS_TRUE && parent->child == replacement,
+	   "%s, ks_json_replace_item constant key: replacement in place (control)", mode);
+	ok(replacement->string != const_name && replacement->string != NULL && strcmp(replacement->string, "name") == 0 &&
+	   !(replacement->type & kJSON_StringIsConst),
+	   "%s, ks_json_replace_item constant key: replacement owns a copy of the key, without the flag (control)", mode);
+	ok(ks_json_type_is_string(replacement), "%s, ks_json_replace_item constant key: replacement is a string (control)",
+	   mode);
+	ok(alloc_calls == 1, "%s, ks_json_replace_item constant key: the key copied, %d allocations (control)",
+	   mode, alloc_calls);
+	/* the replaced item, its value and the replacement's previous key */
+	ok(releases == 3, "%s, ks_json_replace_item constant key: %d releases (control)", mode, releases);
+	ok(nonzero_releases == 0,
+	   "%s, ks_json_replace_item constant key: previous key and replaced item wiped before release (%d not)",
+	   mode, nonzero_releases);
+
+	arm(0);
+	kJSON_Delete(parent);
+	disarm();
+
+	ok(strcmp(const_name, "name") == 0,
+	   "%s, ks_json_replace_item constant key, kJSON_Delete: constant key left intact (control)", mode);
+	/* the parent, the replacement, its value and its key copy */
+	ok(releases == 4, "%s, ks_json_replace_item constant key, kJSON_Delete: key copy released, %d releases (control)",
+	   mode, releases);
+	ok(nonzero_releases == 0,
+	   "%s, ks_json_replace_item constant key, kJSON_Delete: all wiped before release (%d not)",
+	   mode, nonzero_releases);
+
+	if (replaced != KS_TRUE) {
+		kJSON_Delete(replacement);
+	}
+}
+
+/* the copy of a constant key can't be allocated: nothing changes */
+static void test_replace_item_const_key_copy_fails(const char *mode)
+{
+	static char const_name[] = "name";
+	kJSON *old;
+	kJSON *parent = object_with_const_member(const_name, &old);
+	kJSON *replacement = keyed_string(SECRET_KEY, "new");
+	kJSON *item = old;
+	char *replacement_key = replacement->string;
+	int old_type = old->type;
+	int replacement_type = replacement->type;
+	ks_bool_t replaced;
+
+	arm(1);
+	replaced = ks_json_replace_item(parent, &item, replacement);
+	disarm();
+
+	ok(replaced == KS_FALSE && fired && item == old && parent->child == old,
+	   "%s, ks_json_replace_item constant key, copy fails: fails (control)", mode);
+	/* old is read only if the call failed: a replace that succeeded deleted it */
+	ok(replaced == KS_FALSE && old->string == const_name && old->type == old_type &&
+	   replacement->string == replacement_key && replacement->type == replacement_type,
+	   "%s, ks_json_replace_item constant key, copy fails: keys and flags unchanged (control)", mode);
+	ok(releases == 0, "%s, ks_json_replace_item constant key, copy fails: nothing released, %d releases (control)",
+	   mode, releases);
+
+	if (replaced != KS_TRUE) {
+		kJSON_Delete(replacement);
+	}
+	kJSON_Delete(parent);
+}
+
+/* the replace fails after the key was copied (no parent, or a parent without children): the swap is undone */
+static void test_replace_item_const_key_failure(const char *mode, int null_parent)
+{
+	static char const_name[] = "name";
+	kJSON *old;
+	kJSON *parent = object_with_const_member(const_name, &old);
+	kJSON *empty = kJSON_CreateObject();
+	kJSON *replacement = keyed_string(SECRET_KEY, "new");
+	kJSON *item = old;
+	char *replacement_key = replacement->string;
+	int old_type = old->type;
+	int replacement_type = replacement->type;
+	const char *name = null_parent ? "NULL parent" : "empty parent";
+	ks_bool_t replaced;
+
+	if (empty == NULL) {
+		BAIL_OUT("kJSON_CreateObject failed");
+	}
+
+	arm(0);
+	replaced = ks_json_replace_item(null_parent ? NULL : empty, &item, replacement);
+	disarm();
+
+	ok(replaced == KS_FALSE && item == old && parent->child == old,
+	   "%s, ks_json_replace_item constant key, %s: fails (control)", mode, name);
+	ok(old->string == const_name && old->type == old_type && replacement->string == replacement_key &&
+	   replacement->type == replacement_type,
+	   "%s, ks_json_replace_item constant key, %s: keys and flags unchanged (control)", mode, name);
+	ok(alloc_calls == 1 && releases == 1,
+	   "%s, ks_json_replace_item constant key, %s: the key copy allocated and released (%d, %d) (control)",
+	   mode, name, alloc_calls, releases);
+	ok(nonzero_releases == 1,
+	   "%s, ks_json_replace_item constant key, %s: the copy of the live constant key released, %d not wiped (control)",
+	   mode, name, nonzero_releases);
+
+	kJSON_Delete(replacement);
+	kJSON_Delete(empty);
+	kJSON_Delete(parent);
+}
+
+/* the replacement's key is constant: it goes with the replaced item, which leaves it as it is */
+static void test_replace_item_const_replacement_key(const char *mode, int null_parent)
+{
+	/* writable, so a write shows in the comparison instead of crashing */
+	static char const_key[] = SECRET_KEY;
+	kJSON *old;
+	kJSON *parent = object_with_member(&old);
+	kJSON *replacement = kJSON_CreateString("new");
+	kJSON *item = old;
+	char *old_key = old->string;
+	int old_type = old->type;
+	int replacement_type;
+	const char *name = null_parent ? "NULL parent" : "success";
+	ks_bool_t replaced;
+
+	if (replacement == NULL) {
+		BAIL_OUT("kJSON_CreateString failed");
+	}
+	/* as kJSON_AddItemToObjectCS() leaves an item */
+	replacement->string = const_key;
+	replacement->type |= kJSON_StringIsConst;
+	replacement_type = replacement->type;
+
+	arm(0);
+	replaced = ks_json_replace_item(null_parent ? NULL : parent, &item, replacement);
+	disarm();
+
+	if (null_parent) {
+		ok(replaced == KS_FALSE && item == old && parent->child == old,
+		   "%s, ks_json_replace_item constant replacement key, %s: fails (control)", mode, name);
+		ok(old->string == old_key && old->type == old_type && replacement->string == const_key &&
+		   replacement->type == replacement_type,
+		   "%s, ks_json_replace_item constant replacement key, %s: keys and flags unchanged (control)", mode, name);
+		ok(alloc_calls == 0 && releases == 0,
+		   "%s, ks_json_replace_item constant replacement key, %s: nothing allocated or released (%d, %d)",
+		   mode, name, alloc_calls, releases);
+	} else {
+		ok(replaced == KS_TRUE && item == NULL && parent->child == replacement,
+		   "%s, ks_json_replace_item constant replacement key: replacement in place (control)", mode);
+		ok(replacement->string == old_key && !(replacement->type & kJSON_StringIsConst),
+		   "%s, ks_json_replace_item constant replacement key: replacement takes the owned key", mode);
+		ok(alloc_calls == 0, "%s, ks_json_replace_item constant replacement key: %d allocations",
+		   mode, alloc_calls);
+		/* the replaced item and its value; the constant key is not released */
+		ok(releases == 2 && nonzero_releases == 0,
+		   "%s, ks_json_replace_item constant replacement key: %d releases, %d not wiped",
+		   mode, releases, nonzero_releases);
+	}
+	ok(strcmp(const_key, SECRET_KEY) == 0,
+	   "%s, ks_json_replace_item constant replacement key, %s: constant key left intact (control)", mode, name);
+
+	if (replaced != KS_TRUE) {
+		kJSON_Delete(replacement);
+	}
+	kJSON_Delete(parent);
+}
+
+/* kJSON_ReplaceItemViaPointer fails (no parent) or is not called (no replacement): keys and flags stay */
+static void test_replace_item_failure(const char *mode, int null_parent)
+{
+	kJSON *old;
+	kJSON *parent = object_with_member(&old);
+	kJSON *replacement = keyed_string(SECRET_KEY, "new");
+	kJSON *item = old;
+	char *old_key = old->string;
+	char *replacement_key = replacement->string;
+	int old_type = old->type;
+	int replacement_type = replacement->type;
+	const char *name = null_parent ? "NULL parent" : "NULL replacement";
+	ks_bool_t replaced;
+
+	arm(0);
+	replaced = ks_json_replace_item(null_parent ? NULL : parent, &item, null_parent ? replacement : NULL);
+	disarm();
+
+	ok(replaced == KS_FALSE && item == old && parent->child == old, "%s, ks_json_replace_item %s: fails (control)",
+	   mode, name);
+	ok(old->string == old_key && old->type == old_type && replacement->string == replacement_key &&
+	   replacement->type == replacement_type, "%s, ks_json_replace_item %s: keys and flags unchanged (control)",
+	   mode, name);
+	ok(alloc_calls == 0 && releases == 0, "%s, ks_json_replace_item %s: nothing allocated or released (%d, %d)",
+	   mode, name, alloc_calls, releases);
+
+	kJSON_Delete(replacement);
+	kJSON_Delete(parent);
+}
+
+/* array children have no key: the replacement keeps its own */
+static void test_replace_item_array_child(const char *mode)
+{
+	kJSON *parent = kJSON_CreateArray();
+	kJSON *old = kJSON_CreateString("old");
+	kJSON *replacement = keyed_string(SECRET_KEY, "new");
+	kJSON *item = old;
+	char *replacement_key = replacement->string;
+	ks_bool_t replaced;
+
+	if (parent == NULL || old == NULL || !kJSON_AddItemToArray(parent, old)) {
+		BAIL_OUT("creating [\"old\"] failed");
+	}
+
+	arm(0);
+	replaced = ks_json_replace_item(parent, &item, replacement);
+	disarm();
+
+	ok(replaced == KS_TRUE && item == NULL && parent->child == replacement,
+	   "%s, ks_json_replace_item array child: replacement in place (control)", mode);
+	ok(replacement->string == replacement_key && strcmp(replacement->string, SECRET_KEY) == 0,
+	   "%s, ks_json_replace_item array child: replacement keeps its key (control)", mode);
+	ok(releases == 2, "%s, ks_json_replace_item array child: %d releases (control)", mode, releases);
+	ok(nonzero_releases == 0, "%s, ks_json_replace_item array child: replaced item wiped before release (%d not)",
+	   mode, nonzero_releases);
+
+	if (replaced != KS_TRUE) {
+		kJSON_Delete(replacement);
+	}
+	kJSON_Delete(parent);
+}
+
+/* replacing an item with itself changes nothing */
+static void test_replace_item_self(const char *mode)
+{
+	kJSON *old;
+	kJSON *parent = object_with_member(&old);
+	kJSON *item = old;
+	ks_bool_t replaced;
+
+	arm(0);
+	replaced = ks_json_replace_item(parent, &item, old);
+	disarm();
+
+	ok(replaced == KS_TRUE && item == NULL && parent->child == old && strcmp(old->string, "name") == 0,
+	   "%s, ks_json_replace_item with itself: item and key unchanged (control)", mode);
+	ok(alloc_calls == 0 && releases == 0,
+	   "%s, ks_json_replace_item with itself: nothing allocated or released (control)", mode);
+
+	kJSON_Delete(parent);
+}
+
+/* No tree function calls the reallocate hook, so these run with the custom hooks only. */
+static void run_tree_cases(const char *mode)
+{
+	test_delete_parsed_tree(mode);
+	test_delete_number_item(mode);
+	test_delete_reference_and_const_key(mode);
+	test_parse_embedded_nul(mode);
+	test_parse_string_failure(mode);
+	test_parse_object_failure(mode);
+	test_parse_number(mode, "-", 0);
+	test_parse_number(mode, "--" SECRET_NUMBER, 0);
+	test_parse_number(mode, SECRET_NUMBER, 1);
+	test_set_valuestring_longer(mode);
+	test_set_valuestring_shorter(mode);
+	test_add_item_previous_key(mode);
+	test_replace_item_in_object_previous_key(mode);
+	test_duplicate_failure(mode);
+	test_replace_item(mode);
+	test_replace_item_const_key(mode);
+	test_replace_item_const_key_copy_fails(mode);
+	test_replace_item_const_key_failure(mode, 1);
+	test_replace_item_const_key_failure(mode, 0);
+	test_replace_item_const_replacement_key(mode, 0);
+	test_replace_item_const_replacement_key(mode, 1);
+	test_replace_item_failure(mode, 1);
+	test_replace_item_failure(mode, 0);
+	test_replace_item_array_child(mode);
+	test_replace_item_self(mode);
 }
 
 static void run_cases(const char *mode)
@@ -377,7 +1058,7 @@ int main(int argc, char **argv)
 	const char *realloc_mode = "default hooks (moving realloc model)";
 	const char *custom_mode = "custom hooks";
 
-	plan(59);
+	plan(149);
 
 	memset(pad, 'a', PAD_LENGTH);
 	pad[PAD_LENGTH] = '\0';
@@ -391,6 +1072,7 @@ int main(int argc, char **argv)
 
 	install_hooks(0);
 	run_cases(custom_mode);
+	run_tree_cases(custom_mode);
 
 	kJSON_InitHooks(NULL);
 

@@ -185,24 +185,30 @@ static void * CJSON_CDECL internal_realloc(void *pointer, size_t size)
 
 static internal_hooks global_hooks = { internal_malloc, internal_free, internal_realloc };
 
-/* libks local change: zero a buffer before releasing it, so printed JSON does not stay in
- * freed memory. The stores go through a volatile pointer so they are not removed as dead stores. */
+/* libks local change: zero a buffer before releasing it, so JSON text, strings and numbers do not
+ * stay in freed memory. memset is called through a volatile function pointer: the compiler cannot
+ * know the call is memset, so it cannot drop it as a store to memory that is about to be freed. */
+static void *(CJSON_CDECL *const volatile wipe_memset)(void *, int, size_t) = memset;
+
 static void wipe_and_free(const internal_hooks * const hooks, void *pointer, size_t size)
 {
-    volatile unsigned char *bytes = (volatile unsigned char*)pointer;
-    size_t i = 0;
-
     if (pointer == NULL)
     {
         return;
     }
 
-    for (i = 0; i < size; i++)
-    {
-        bytes[i] = 0;
-    }
+    wipe_memset(pointer, 0, size);
 
     hooks->deallocate(pointer);
+}
+
+/* libks local change: wipe a string of a tree before releasing it. The strings cJSON allocates hold
+ * only zero bytes after their first NUL (kJSON_strdup() allocates exactly, parse_string() clears the
+ * rest of its block and kJSON_SetValuestring() the rest of the old value), so strlen + 1 bytes cover
+ * their content. */
+static void wipe_string_and_free(const internal_hooks * const hooks, char *string)
+{
+    wipe_and_free(hooks, string, strlen(string) + sizeof(""));
 }
 
 static unsigned char* kJSON_strdup(const unsigned char* string, const internal_hooks * const hooks)
@@ -280,17 +286,19 @@ CJSON_PUBLIC(void) kJSON_Delete(kJSON *item)
         {
             kJSON_Delete(item->child);
         }
+        /* libks local change: wipe the value string, the key and the item (which holds a number
+         * value) before releasing them */
         if (!(item->type & kJSON_IsReference) && (item->valuestring != NULL))
         {
-            global_hooks.deallocate(item->valuestring);
+            wipe_string_and_free(&global_hooks, item->valuestring);
             item->valuestring = NULL;
         }
         if (!(item->type & kJSON_StringIsConst) && (item->string != NULL))
         {
-            global_hooks.deallocate(item->string);
+            wipe_string_and_free(&global_hooks, item->string);
             item->string = NULL;
         }
-        global_hooks.deallocate(item);
+        wipe_and_free(&global_hooks, item, sizeof(kJSON));
         item = next;
     }
 }
@@ -398,8 +406,8 @@ loop_end:
     number = strtod((const char*)number_c_string, (char**)&after_end);
     if (number_c_string == after_end)
     {
-        /* free the temporary buffer */
-        input_buffer->hooks.deallocate(number_c_string);
+        /* libks local change: wipe the temporary buffer before releasing it */
+        wipe_and_free(&input_buffer->hooks, number_c_string, number_string_length + 1);
         return false; /* parse_error */
     }
 
@@ -422,8 +430,8 @@ loop_end:
     item->type = kJSON_Number;
 
     input_buffer->offset += (size_t)(after_end - number_c_string);
-    /* free the temporary buffer */
-    input_buffer->hooks.deallocate(number_c_string);
+    /* libks local change: wipe the temporary buffer before releasing it */
+    wipe_and_free(&input_buffer->hooks, number_c_string, number_string_length + 1);
     return true;
 }
 
@@ -474,6 +482,8 @@ CJSON_PUBLIC(char*) kJSON_SetValuestring(kJSON *object, const char *valuestring)
             return NULL;
         }
         strcpy(object->valuestring, valuestring);
+        /* libks local change: clear the rest of the old value, so no byte of it stays after the new NUL */
+        memset(object->valuestring + v1_len, 0, v2_len - v1_len);
         return object->valuestring;
     }
     copy = (char*) kJSON_strdup((const unsigned char*)valuestring, &global_hooks);
@@ -483,7 +493,8 @@ CJSON_PUBLIC(char*) kJSON_SetValuestring(kJSON *object, const char *valuestring)
     }
     if (object->valuestring != NULL)
     {
-        kJSON_free(object->valuestring);
+        /* libks local change: wipe the old value before releasing it */
+        wipe_string_and_free(&global_hooks, object->valuestring);
     }
     object->valuestring = copy;
 
@@ -841,6 +852,9 @@ static kJSON_bool parse_string(kJSON * const item, parse_buffer * const input_bu
     const unsigned char *input_end = buffer_at_offset(input_buffer) + 1;
     unsigned char *output_pointer = NULL;
     unsigned char *output = NULL;
+    /* libks local change: declared here, so the fail path can wipe the whole block */
+    size_t allocation_length = 0;
+    size_t output_length = 0;
 
     /* not a string */
     if (buffer_at_offset(input_buffer)[0] != '\"')
@@ -850,7 +864,6 @@ static kJSON_bool parse_string(kJSON * const item, parse_buffer * const input_bu
 
     {
         /* calculate approximate size of the output (overestimate) */
-        size_t allocation_length = 0;
         size_t skipped_bytes = 0;
         while (((size_t)(input_end - input_buffer->content) < input_buffer->length) && (*input_end != '\"'))
         {
@@ -941,6 +954,13 @@ static kJSON_bool parse_string(kJSON * const item, parse_buffer * const input_bu
     /* zero terminate the output */
     *output_pointer = '\0';
 
+    /* libks local change: clear the block after the string's first NUL, so a wipe of strlen + 1
+     * bytes covers the whole content. The block is at least one byte larger than the string
+     * (allocation_length counts the opening quote), larger still when \u escapes shrink, and
+     * \u0000 ends the string early. */
+    output_length = strlen((const char*)output);
+    memset(output + output_length, 0, allocation_length + sizeof("") - output_length);
+
     item->type = kJSON_String;
     item->valuestring = (char*)output;
 
@@ -952,7 +972,8 @@ static kJSON_bool parse_string(kJSON * const item, parse_buffer * const input_bu
 fail:
     if (output != NULL)
     {
-        input_buffer->hooks.deallocate(output);
+        /* libks local change: wipe the partly unescaped string before releasing it */
+        wipe_and_free(&input_buffer->hooks, output, allocation_length + sizeof(""));
         output = NULL;
     }
 
@@ -2101,7 +2122,8 @@ static kJSON_bool add_item_to_object(kJSON * const object, const char * const st
 
     if (!(item->type & kJSON_StringIsConst) && (item->string != NULL))
     {
-        hooks->deallocate(item->string);
+        /* libks local change: wipe the previous key before releasing it */
+        wipe_string_and_free(hooks, item->string);
     }
 
     item->string = new_key;
@@ -2428,7 +2450,8 @@ static kJSON_bool replace_item_in_object(kJSON *object, const char *string, kJSO
     /* replace the name in the replacement */
     if (!(replacement->type & kJSON_StringIsConst) && (replacement->string != NULL))
     {
-        kJSON_free(replacement->string);
+        /* libks local change: wipe the previous key before releasing it */
+        wipe_string_and_free(&global_hooks, replacement->string);
     }
     replacement->string = (char*)kJSON_strdup((const unsigned char*)string, &global_hooks);
     if (replacement->string == NULL)
