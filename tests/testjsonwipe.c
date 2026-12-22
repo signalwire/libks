@@ -980,7 +980,8 @@ static void test_replace_item_array_child(const char *mode)
 
 	ok(replaced == KS_TRUE && item == NULL && parent->child == replacement,
 	   "%s, ks_json_replace_item array child: replacement in place (control)", mode);
-	ok(replacement->string == replacement_key && strcmp(replacement->string, SECRET_KEY) == 0,
+	ok(replacement->string != NULL && replacement->string == replacement_key &&
+	   strcmp(replacement->string, SECRET_KEY) == 0,
 	   "%s, ks_json_replace_item array child: replacement keeps its key (control)", mode);
 	ok(releases == 2, "%s, ks_json_replace_item array child: %d releases (control)", mode, releases);
 	ok(nonzero_releases == 0, "%s, ks_json_replace_item array child: replaced item wiped before release (%d not)",
