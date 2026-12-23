@@ -93,6 +93,28 @@ typedef struct kws_s kws_t;
 
 typedef void (*kws_init_callback_t)(kws_t *kws, SSL* ssl);
 
+/* Threads. One thread may read frames (kws_read_frame(), kws_wait_sock())
+ * while other threads write them (kws_write_frame()), and any of them may call
+ * kws_close(): the kws serializes its SSL object and socket itself, holding its
+ * lock only for each SSL or socket call, not across waits.
+ *
+ * That holds once the handshake is complete. With KWS_BLOCK or
+ * ws_handshake_timeout_ms it is complete when kws_init_ex()/kws_connect()
+ * returns. Without them kws_read_frame() goes on with it: until it is complete
+ * kws_write_frame() fails, and only the thread that reads may close the kws.
+ *
+ * kws_read_frame() is not read-only: on a close frame or an error it sends the
+ * close frame and closes the socket. Once a close has begun, on any thread,
+ * reads and writes fail at once. A frame another thread is writing at that
+ * moment is waited for, about 0.2 s at most: if the peer has not taken it by
+ * then it is cut, and the socket is closed without a close frame behind it.
+ * A write that fails part-way cuts its frame the same way. Nothing can follow
+ * a cut frame: kws_write_frame() fails from then on, and the kws can only be
+ * closed. A thread that only reads learns of it: kws_wait_sock() returns
+ * KS_POLL_ERROR, and kws_read_frame() fails and closes the kws.
+ * One thread reads at a time, and kws_destroy() still needs every other thread
+ * done with the kws. */
+
 KS_DECLARE(ks_ssize_t) kws_read_frame(kws_t *kws, kws_opcode_t *oc, uint8_t **data);
 KS_DECLARE(ks_ssize_t) kws_write_frame(kws_t *kws, kws_opcode_t oc, const void *data, ks_size_t bytes);
 KS_DECLARE(ks_ssize_t) kws_raw_read(kws_t *kws, void *data, ks_size_t bytes, int block);

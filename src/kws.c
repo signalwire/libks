@@ -88,8 +88,374 @@ struct kws_s {
 	ks_json_t *params;
 
 	ks_ssize_t payload_size_max;
+
+	/* One thread may read frames while other threads write them, as a media
+	 * stream does with a read thread and a write thread on one connection. An
+	 * SSL object is not thread safe, and reading writes too: kws_read_frame()
+	 * sends the close frame and closes the socket when the peer closes.
+	 * write_mutex: one frame on the wire at a time, held for the whole frame
+	 * with its retries, and by kws_close().
+	 * io_mutex: held only around each SSL or socket call, never across a wait,
+	 * so a reader waiting for data and a writer waiting for the peer to drain
+	 * do not hold each other up. Taken after write_mutex, never before it. It
+	 * also covers down, closing, write_cut, logical_established and
+	 * ssl_io_error, which one thread sets and another reads. */
+	ks_mutex_t *write_mutex;
+	ks_mutex_t *io_mutex;
+
+	/* kws_close() has begun, on any thread. It sets this before it waits for
+	 * write_mutex: writes that come now fail at once, no other thread reads the
+	 * connection, and a write in progress stops being patient with the peer
+	 * (kws_write_retry_ms()). down follows once the close has write_mutex. */
+	int closing;
+
+	/* kws_raw_write() gave a write up part-way. Some of it is on the wire, or
+	 * the SSL object holds a record of it. Nothing can follow it, and it stays
+	 * set: kws_write_frame() fails, and kws_close() sends no close frame and no
+	 * TLS shutdown behind it. Reads fail too, and kws_wait_sock() reports an
+	 * error, so a thread that only reads finds out and closes. With TLS another
+	 * write does not get rid of that record. Every frame is built in
+	 * write_buffer, so OpenSSL takes the next SSL_write() for a retry of the one
+	 * it holds: it sends the old record and counts as many bytes of the new
+	 * frame as sent. */
+	int write_cut;
+
+	/* Reads and writes block until they are done, as on a blocking socket (what
+	 * a handshake with ws_handshake_timeout_ms leaves behind). The socket itself
+	 * stays non-blocking and the waiting is done outside io_mutex: a thread
+	 * blocked in the kernel inside SSL_read() would hold io_mutex, and no other
+	 * thread could write until the peer sent something. */
+	int io_blocks;
 };
 
+/* Blocking mode waits for the socket this long at a time, then looks at the kws again. */
+#define KWS_IO_WAIT_MS 100
+
+#define SSL_IO_ERROR(err) (err == SSL_ERROR_SYSCALL || err == SSL_ERROR_SSL)
+#define SSL_ERROR_WANT_READ_WRITE(err) (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+
+#ifdef WIN32
+#define kws_errno_set(e) WSASetLastError(e)
+#define kws_errno_would_block(e) ((e) == WSAEWOULDBLOCK)
+#define KWS_ERRNO_CLOSED WSAENOTSOCK
+#else
+#define kws_errno_set(e) (errno = (e))
+#define kws_errno_would_block(e) ((e) == EAGAIN || (e) == EWOULDBLOCK)
+#define KWS_ERRNO_CLOSED EBADF
+#endif
+
+static void kws_write_lock(kws_t *kws)
+{
+	if (kws->write_mutex) ks_mutex_lock(kws->write_mutex);
+}
+
+static void kws_write_unlock(kws_t *kws)
+{
+	if (kws->write_mutex) ks_mutex_unlock(kws->write_mutex);
+}
+
+static void kws_io_lock(kws_t *kws)
+{
+	if (kws->io_mutex) ks_mutex_lock(kws->io_mutex);
+}
+
+static void kws_io_unlock(kws_t *kws)
+{
+	if (kws->io_mutex) ks_mutex_unlock(kws->io_mutex);
+}
+
+static ks_status_t kws_create_mutexes(kws_t *kws, ks_pool_t *pool)
+{
+	if (!kws->write_mutex && ks_mutex_create(&kws->write_mutex, KS_MUTEX_FLAG_DEFAULT, pool) != KS_STATUS_SUCCESS) {
+		return KS_STATUS_FAIL;
+	}
+
+	if (!kws->io_mutex && ks_mutex_create(&kws->io_mutex, KS_MUTEX_FLAG_DEFAULT, pool) != KS_STATUS_SUCCESS) {
+		return KS_STATUS_FAIL;
+	}
+
+	return KS_STATUS_SUCCESS;
+}
+
+static void kws_set_down(kws_t *kws)
+{
+	kws_io_lock(kws);
+	kws->down = 1;
+	kws_io_unlock(kws);
+}
+
+static int kws_is_down(kws_t *kws)
+{
+	int down;
+
+	kws_io_lock(kws);
+	down = kws->down;
+	kws_io_unlock(kws);
+
+	return down;
+}
+
+static void kws_set_logical_established(kws_t *kws)
+{
+	kws_io_lock(kws);
+	kws->logical_established = 1;
+	kws_io_unlock(kws);
+}
+
+/* Frames can be written: the handshake is complete, no close has begun and no
+ * write was cut. */
+static int kws_is_open(kws_t *kws)
+{
+	int is_open;
+
+	kws_io_lock(kws);
+	is_open = kws->logical_established && !kws->down && !kws->closing && !kws->write_cut;
+	kws_io_unlock(kws);
+
+	return is_open;
+}
+
+static void kws_set_write_cut(kws_t *kws)
+{
+	kws_io_lock(kws);
+	kws->write_cut = 1;
+	kws_io_unlock(kws);
+}
+
+/* How long to wait before a write is tried again. A kws that blocks is patient
+ * with a peer that does not read: its WS_WRITE_SANITY tries take about 7.5 s.
+ * Not once a close has begun. kws_close() waits for the frame being written,
+ * and writes its own close frame with these tries: from then on they are 1 ms
+ * apart, as on a kws that does not block, about 0.2 s for all of them. */
+static int kws_write_retry_ms(kws_t *kws, int sanity, int closing)
+{
+	int ms = 1;
+
+	if (kws->block && !closing) {
+		if (sanity < WS_WRITE_SANITY * 3 / 4) {
+			ms = 50;
+		} else if (sanity < WS_WRITE_SANITY / 2) {
+			ms = 25;
+		}
+	}
+
+	return ms;
+}
+
+/* With io_mutex held: may this thread read the connection? Not once the socket
+ * is closed, its number may belong to another socket by now. And not once a
+ * close has begun, unless this is the closing thread (closer): the TLS shutdown
+ * in kws_close() reads the connection itself, and a thread reading alongside it
+ * would get a stream with pieces missing and take it for whole frames. Nor once
+ * a write was cut: the kws can only be closed then, and the read that fails is
+ * how a thread that only reads comes to close it. */
+static int kws_may_read(kws_t *kws, int closer)
+{
+	return kws->sock != KS_SOCK_INVALID && (closer || !(kws->down || kws->closing || kws->write_cut));
+}
+
+/* What blocking mode waits for after an SSL call that could not finish. */
+static int kws_ssl_wait_flags(kws_t *kws, int ssl_err)
+{
+	if (!kws->io_blocks) {
+		return 0;
+	}
+
+	if (ssl_err == SSL_ERROR_WANT_READ) {
+		return KS_POLL_READ;
+	}
+
+	if (ssl_err == SSL_ERROR_WANT_WRITE) {
+		return KS_POLL_WRITE;
+	}
+
+	return 0;
+}
+
+/* SSL_read() with its SSL_get_error(), under io_mutex. *ssl_err is the error of
+ * the last SSL_read() alone, and 0 when r > 0: a read that blocking mode waited
+ * for and tried again leaves none behind. Sets ssl_io_error when that is an I/O
+ * error. closer: the caller is kws_close(), reading for the TLS shutdown.
+ * A read that is not allowed (kws_may_read()) fails as SSL_ERROR_ZERO_RETURN,
+ * which is not an I/O error: ssl_io_error stays as it was, so a close in
+ * progress on another thread still does its TLS shutdown. */
+static int kws_ssl_read(kws_t *kws, void *data, int bytes, int *ssl_err, int closer)
+{
+	for (;;) {
+		ks_socket_t sock;
+		int r, wait = 0;
+
+		*ssl_err = 0;
+		kws_io_lock(kws);
+
+		if (!kws_may_read(kws, closer)) {
+			kws_io_unlock(kws);
+			*ssl_err = SSL_ERROR_ZERO_RETURN;
+			return -1;
+		}
+
+		ERR_clear_error();
+		r = SSL_read(kws->ssl, data, bytes);
+
+		if (r <= 0) {
+			*ssl_err = SSL_get_error(kws->ssl, r);
+			wait = kws_ssl_wait_flags(kws, *ssl_err);
+
+			if (SSL_IO_ERROR(*ssl_err)) {
+				kws->ssl_io_error = 1;
+			}
+		}
+
+		sock = kws->sock;
+		kws_io_unlock(kws);
+
+		if (!wait) {
+			return r;
+		}
+
+		ks_wait_sock(sock, KWS_IO_WAIT_MS, wait);
+	}
+}
+
+/* SSL_write() with its SSL_get_error(), under io_mutex. *ssl_err is the error
+ * of the last SSL_write() alone, and 0 when r > 0, as in kws_ssl_read(): a
+ * write that waited for the peer and then went out has none. Sets ssl_io_error
+ * when that is an I/O error. On a closed kws it fails as a read that is not
+ * allowed does in kws_ssl_read(). *closing: a close has begun. */
+static int kws_ssl_write(kws_t *kws, const void *data, int bytes, int *ssl_err, int *closing)
+{
+	for (;;) {
+		ks_socket_t sock;
+		int r, wait = 0;
+
+		*ssl_err = 0;
+		kws_io_lock(kws);
+		*closing = kws->closing;
+
+		if (kws->sock == KS_SOCK_INVALID) {
+			kws_io_unlock(kws);
+			*ssl_err = SSL_ERROR_ZERO_RETURN;
+			return -1;
+		}
+
+		ERR_clear_error();
+		r = SSL_write(kws->ssl, data, bytes);
+
+		if (r <= 0) {
+			*ssl_err = SSL_get_error(kws->ssl, r);
+			wait = kws_ssl_wait_flags(kws, *ssl_err);
+
+			if (SSL_IO_ERROR(*ssl_err)) {
+				kws->ssl_io_error = 1;
+			}
+		}
+
+		sock = kws->sock;
+		kws_io_unlock(kws);
+
+		if (!wait) {
+			return r;
+		}
+
+		ks_wait_sock(sock, KWS_IO_WAIT_MS, wait);
+	}
+}
+
+/* recv() under io_mutex. A read that is not allowed (kws_may_read()) fails
+ * with an errno that is not a would-block one. */
+static int kws_sock_recv(kws_t *kws, void *data, int bytes)
+{
+	for (;;) {
+		ks_socket_t sock;
+		int r, err = 0, wait = 0;
+
+		kws_io_lock(kws);
+
+		if (!kws_may_read(kws, 0)) {
+			kws_io_unlock(kws);
+			kws_errno_set(KWS_ERRNO_CLOSED);
+			return -1;
+		}
+
+		r = (int)recv(kws->sock, data, bytes, 0);
+
+		if (r < 0) {
+			err = ks_errno();
+			wait = kws->io_blocks && kws_errno_would_block(err);
+		}
+
+		sock = kws->sock;
+		kws_io_unlock(kws);
+
+		if (!wait) {
+			if (r < 0) {
+				kws_errno_set(err); /* the caller reads it, and the unlock may have changed it */
+			}
+
+			return r;
+		}
+
+		ks_wait_sock(sock, KWS_IO_WAIT_MS, KS_POLL_READ);
+	}
+}
+
+/* send() under io_mutex. In blocking mode all of it goes, as send() on a
+ * blocking socket has it. A closed kws fails with an errno that is not a
+ * would-block one. *closing: a close has begun. */
+static int kws_sock_send(kws_t *kws, const void *data, int bytes, int *closing)
+{
+	int sent = 0;
+
+	for (;;) {
+		ks_socket_t sock;
+		int r, err = 0, blocks;
+
+		kws_io_lock(kws);
+		*closing = kws->closing;
+
+		if (kws->sock == KS_SOCK_INVALID) {
+			kws_io_unlock(kws);
+
+			if (sent) {
+				return sent;
+			}
+
+			kws_errno_set(KWS_ERRNO_CLOSED);
+			return -1;
+		}
+
+		r = (int)send(kws->sock, (const char *)data + sent, bytes - sent, 0);
+
+		if (r < 0) {
+			err = ks_errno();
+		}
+
+		blocks = kws->io_blocks;
+		sock = kws->sock;
+		kws_io_unlock(kws);
+
+		if (r > 0) {
+			sent += r;
+		}
+
+		if (r < 0 && !(blocks && kws_errno_would_block(err))) {
+			if (sent) {
+				return sent; /* the next call reports the error */
+			}
+
+			kws_errno_set(err); /* the caller reads it, and the unlock may have changed it */
+			return -1;
+		}
+
+		if (!blocks || sent == bytes) {
+			return sent;
+		}
+
+		if (r <= 0) {
+			ks_wait_sock(sock, KWS_IO_WAIT_MS, KS_POLL_WRITE);
+		}
+	}
+}
 
 
 static int cheezy_get_var(char *data, char *name, char *buf, ks_size_t buflen)
@@ -399,9 +765,6 @@ static int ws_server_handshake(kws_t *kws)
 
 }
 
-#define SSL_IO_ERROR(err) (err == SSL_ERROR_SYSCALL || err == SSL_ERROR_SSL)
-#define SSL_ERROR_WANT_READ_WRITE(err) (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
-
 KS_DECLARE(ks_ssize_t) kws_raw_read(kws_t *kws, void *data, ks_size_t bytes, int block)
 {
 	int r;
@@ -428,21 +791,14 @@ KS_DECLARE(ks_ssize_t) kws_raw_read(kws_t *kws, void *data, ks_size_t bytes, int
 
 	if (kws->ssl) {
 		do {
-			ERR_clear_error();
-			r = SSL_read(kws->ssl, data, (int)bytes);
+			r = kws_ssl_read(kws, data, (int)bytes, &ssl_err, 0);
 			if (r == 0) {
-				ssl_err = SSL_get_error(kws->ssl, r);
 				if (ssl_err != SSL_ERROR_ZERO_RETURN) {
 					ks_log(KS_LOG_WARNING, "Weird SSL_read error: %d\n", ssl_err);
-					if (SSL_IO_ERROR(ssl_err)) {
-						kws->ssl_io_error = 1;
-					}
 				}
 			}
 
 			if (r < 0) {
-				ssl_err = SSL_get_error(kws->ssl, r);
-
 				if (SSL_ERROR_WANT_READ_WRITE(ssl_err)) {
 					if (!block) {
 						r = -2;
@@ -451,10 +807,6 @@ KS_DECLARE(ks_ssize_t) kws_raw_read(kws_t *kws, void *data, ks_size_t bytes, int
 					kws->x++;
 					ks_sleep_ms(10);
 				} else {
-					if (SSL_IO_ERROR(ssl_err)) {
-						kws->ssl_io_error = 1;
-					}
-
 					r = -1;
 					goto end;
 				}
@@ -466,7 +818,7 @@ KS_DECLARE(ks_ssize_t) kws_raw_read(kws_t *kws, void *data, ks_size_t bytes, int
 	}
 
 	do {
-		r = recv(kws->sock, data, (int)bytes, 0);
+		r = kws_sock_recv(kws, data, (int)bytes);
 
 		if (r == -1) {
 			if (!block && ks_errno_is_blocking(ks_errno())) {
@@ -558,19 +910,14 @@ KS_DECLARE(ks_ssize_t) kws_raw_write(kws_t *kws, void *data, ks_size_t bytes)
 	int r;
 	int sanity = WS_WRITE_SANITY;
 	int ssl_err = 0;
+	int closing = 0;
 	ks_size_t wrote = 0;
 
 	if (kws->ssl) {
 		do {
-			ERR_clear_error();
-			r = SSL_write(kws->ssl, (void *)((unsigned char *)data + wrote), (int)(bytes - wrote));
+			r = kws_ssl_write(kws, (void *)((unsigned char *)data + wrote), (int)(bytes - wrote), &ssl_err, &closing);
 
 			if (r == 0) {
-				ssl_err = SSL_get_error(kws->ssl, r);
-				if (SSL_IO_ERROR(ssl_err)) {
-					kws->ssl_io_error = 1;
-				}
-
 				ssl_err = 42;
 				break;
 			}
@@ -580,27 +927,11 @@ KS_DECLARE(ks_ssize_t) kws_raw_write(kws_t *kws, void *data, ks_size_t bytes)
 			}
 
 			if (sanity < WS_WRITE_SANITY) {
-				int ms = 1;
-
-				if (kws->block) {
-					if (sanity < WS_WRITE_SANITY * 3 / 4) {
-						ms = 50;
-					} else if (sanity < WS_WRITE_SANITY / 2) {
-						ms = 25;
-					}
-				}
-
-				ks_sleep_ms(ms);
+				ks_sleep_ms(kws_write_retry_ms(kws, sanity, closing));
 			}
 
 			if (r < 0) {
-				ssl_err = SSL_get_error(kws->ssl, r);
-
 				if (!SSL_ERROR_WANT_READ_WRITE(ssl_err)) {
-					if (SSL_IO_ERROR(ssl_err)) {
-						kws->ssl_io_error = 1;
-					}
-
 					break;
 				}
 
@@ -615,27 +946,25 @@ KS_DECLARE(ks_ssize_t) kws_raw_write(kws_t *kws, void *data, ks_size_t bytes)
 			r = ssl_err * -1;
 		}
 
+		if (wrote < bytes) {
+			/* Given up, whatever the error. SSL_write() reports nothing of a
+			 * write it has not finished: records of it may be on the wire, and
+			 * the SSL object may hold one. */
+			kws_set_write_cut(kws);
+		}
+
 		return r > 0 ? wrote : r;
 	}
 
 	do {
-		r = send(kws->sock, (void *)((unsigned char *)data + wrote), (int)(bytes - wrote), 0);
+		r = kws_sock_send(kws, (void *)((unsigned char *)data + wrote), (int)(bytes - wrote), &closing);
 
 		if (r > 0) {
 			wrote += r;
 		}
 
 		if (sanity < WS_WRITE_SANITY) {
-			int ms = 1;
-
-			if (kws->block) {
-				if (sanity < WS_WRITE_SANITY * 3 / 4) {
-					ms = 50;
-				} else if (sanity < WS_WRITE_SANITY / 2) {
-					ms = 25;
-				}
-			}
-			ks_sleep_ms(ms);
+			ks_sleep_ms(kws_write_retry_ms(kws, sanity, closing));
 		}
 
 		if (r == -1) {
@@ -649,6 +978,11 @@ KS_DECLARE(ks_ssize_t) kws_raw_write(kws_t *kws, void *data, ks_size_t bytes)
 	//if (r<0) {
 		//printf("wRITE FAIL: %s\n", strerror(errno));
 	//}
+
+	if (wrote > 0 && wrote < bytes) {
+		/* Given up with a piece of it on the wire. */
+		kws_set_write_cut(kws);
+	}
 
 	return r >= 0 ? wrote : r;
 }
@@ -735,11 +1069,11 @@ static int establish_client_logical_layer(kws_t *kws)
 		}
 	}
 
-	while (!kws->down && !kws->handshake) {
+	while (!kws_is_down(kws) && !kws->handshake) {
 		int r = ws_client_handshake(kws);
 
 		if (r < 0) {
-			kws->down = 1;
+			kws_set_down(kws);
 			return -1;
 		}
 
@@ -749,7 +1083,6 @@ static int establish_client_logical_layer(kws_t *kws)
 
 	}
 
-	kws->logical_established = 1;
 	if (kws->ssl) {
 		strncpy(kws->cipher_name, SSL_get_cipher_name(kws->ssl), sizeof(kws->cipher_name) - 1);
 		ks_log(KS_LOG_INFO, "SSL negotiation succeeded, negotiated cipher is: %s\n", kws->cipher_name);
@@ -776,6 +1109,11 @@ static int establish_client_logical_layer(kws_t *kws)
 	} else {
 		memset(kws->cipher_name, 0, sizeof(kws->cipher_name));
 	}
+
+	/* Only now, with the certificate checked: until it is established no frame
+	 * is written to the peer (kws_is_open()), and a kws that failed the check
+	 * fails it again on the next kws_read_frame(). */
+	kws_set_logical_established(kws);
 
 	return 0;
 }
@@ -857,11 +1195,11 @@ static int establish_server_logical_layer(kws_t *kws)
 
 	}
 
-	while (!kws->down && !kws->handshake) {
+	while (!kws_is_down(kws) && !kws->handshake) {
 		int r = ws_server_handshake(kws);
 
 		if (r < 0) {
-			kws->down = 1;
+			kws_set_down(kws);
 			return -1;
 		}
 
@@ -871,7 +1209,7 @@ static int establish_server_logical_layer(kws_t *kws)
 
 	}
 
-	kws->logical_established = 1;
+	kws_set_logical_established(kws);
 	if (kws->ssl) {
 		ks_log(KS_LOG_INFO, "SSL negotiation succeeded, negotiated cipher is: %s\n", SSL_get_cipher_name(kws->ssl));
 	}
@@ -928,6 +1266,11 @@ KS_DECLARE(ks_status_t) kws_init_ex(kws_t **kwsP, ks_socket_t sock, SSL_CTX *ssl
 	kws->sanity = WS_INIT_SANITY;
 	kws->ssl_ctx = ssl_ctx;
 
+	if (kws_create_mutexes(kws, pool) != KS_STATUS_SUCCESS) {
+		ks_log(KS_LOG_ERROR, "Failed to create kws mutexes\n");
+		goto err;
+	}
+
 	kws->buflen = 1024 * 64;
 	kws->bbuflen = kws->buflen;
 
@@ -942,15 +1285,17 @@ KS_DECLARE(ks_status_t) kws_init_ex(kws_t **kwsP, ks_socket_t sock, SSL_CTX *ssl
 	ks_socket_common_setup(sock);
 
 	{
-		/* Optional bound on the TLS + WS-upgrade handshake. The socket is
-		 * blocking by default, so without this a stalled upgrade (peer
-		 * completes the TCP+TLS but never returns the HTTP 101) hangs here
-		 * forever -- kws_connect's timeout only covers the TCP connect, not
+		/* Optional bound on the TLS + WS-upgrade handshake. The socket does
+		 * not block (ks_socket_common_setup()): a kws that blocks retries, and
+		 * without this a stalled upgrade (peer completes the TCP+TLS but never
+		 * returns the HTTP 101) keeps kws_init_ex() here for as long as the
+		 * retries last -- kws_connect's timeout only covers the TCP connect, not
 		 * the handshake reads. When the caller passes "ws_handshake_timeout_ms"
 		 * in params we drive the same resumable handshake state machine that
 		 * kws_read_frame re-drives, but non-blocking against a wall-clock
 		 * deadline, then restore blocking semantics for steady-state reads.
-		 * Absent / 0 = unchanged blocking behavior. */
+		 * Absent / 0 = unchanged blocking behavior.
+		 * Blocking semantics, not a blocking socket: see io_blocks. */
 		uint32_t hs_timeout_ms = (uint32_t)ks_json_get_object_number_int(params, "ws_handshake_timeout_ms", 0);
 		int ll;
 
@@ -979,7 +1324,7 @@ KS_DECLARE(ks_status_t) kws_init_ex(kws_t **kwsP, ks_socket_t sock, SSL_CTX *ssl
 			}
 
 			kws->block = saved_block;
-			ks_socket_option(kws->sock, KS_SO_NONBLOCK, KS_FALSE);
+			kws->io_blocks = 1;
 		} else {
 			ll = establish_logical_layer(kws);
 		}
@@ -1093,25 +1438,50 @@ KS_DECLARE(void) kws_destroy(kws_t **kwsP)
 	kws->buffer = kws->bbuffer = NULL;
 	if (kws->params) ks_json_delete(&kws->params);
 
+	if (kws->write_mutex) ks_mutex_destroy(&kws->write_mutex);
+	if (kws->io_mutex) ks_mutex_destroy(&kws->io_mutex);
+
 	ks_pool_free(&kws);
 	kws = NULL;
 }
 
 KS_DECLARE(ks_ssize_t) kws_close(kws_t *kws, int16_t reason)
 {
+	int cut;
+
+	/* The close has begun, see closing. And it does not wait on the peer for
+	 * good: a thread that is waiting in a read or a write (io_blocks) stops
+	 * waiting, so a frame it is writing lets go of write_mutex. */
+	kws_io_lock(kws);
+	kws->closing = 1;
+	kws->io_blocks = 0;
+	kws_io_unlock(kws);
+
+	/* Called by a reading thread too (kws_read_frame() on a close frame or an
+	 * error). Wait for a frame another thread is writing, so the close frame
+	 * does not land inside it, and so writers after this see down. */
+	kws_write_lock(kws);
+
+	kws_io_lock(kws);
 
 	if (kws->down) {
+		kws_io_unlock(kws);
+		kws_write_unlock(kws);
 		return -1;
 	}
 
 	kws->down = 1;
+	cut = kws->write_cut;
+	kws_io_unlock(kws);
 
 	if (kws->uri) {
 		ks_pool_free(&kws->uri);
 		kws->uri = NULL;
 	}
 
-	if (kws->handshake && kws->sock != KS_SOCK_INVALID) {
+	/* Not behind a write that was cut: the close frame would land inside that
+	 * frame, or be refused by an SSL object that still holds a record of it. */
+	if (kws->handshake && kws->sock != KS_SOCK_INVALID && !cut) {
 		uint16_t *u16;
 		int16_t got_reason = reason ? reason : WS_NORMAL_CLOSE /* regular close initiated by us */;
 
@@ -1154,38 +1524,60 @@ KS_DECLARE(ks_ssize_t) kws_close(kws_t *kws, int16_t reason)
 		   To avoid stuck in this process in case of dead peers,
 		   we wait for WS_SOFT_BLOCK time (1s) before we give up.
 		*/
-		int code = 0, rcode = 0;
+		int code = 0;
 		int ssl_error = 0;
+		int shutdown_state;
 		int n = 0, block_n = WS_SOFT_BLOCK / 10;
+		ks_time_t deadline = ks_time_now() + (ks_time_t)WS_SOFT_BLOCK * KS_USEC_PER_MSEC;
+		char drain[4096]; /* not kws->buffer: a reading thread may be using it */
 
-		/* SSL layer was never established or underlying IO error occured */
-		if (!kws->secure_established || kws->ssl_io_error) {
+		kws_io_lock(kws);
+
+		/* SSL layer was never established or underlying IO error occured,
+		 * or the SSL object holds a record of a write that was cut: the
+		 * close_notify cannot go out behind it. That write may be the close
+		 * frame above, so this is write_cut as it is now. */
+		if (!kws->secure_established || kws->ssl_io_error || kws->write_cut) {
+			kws_io_unlock(kws);
 			goto end;
 		}
 
+		shutdown_state = SSL_get_shutdown(kws->ssl);
+
 		/* connection has been already closed */
-		if (SSL_get_shutdown(kws->ssl) & SSL_SENT_SHUTDOWN) {
+		if (shutdown_state & SSL_SENT_SHUTDOWN) {
+			kws_io_unlock(kws);
 			goto end;
 		}
 
 		/* peer closes the connection */
-		if (SSL_get_shutdown(kws->ssl) & SSL_RECEIVED_SHUTDOWN) {
+		if (shutdown_state & SSL_RECEIVED_SHUTDOWN) {
 			ERR_clear_error();
 			SSL_shutdown(kws->ssl);
+			kws_io_unlock(kws);
 			goto end;
 		}
 
+		kws_io_unlock(kws);
+
 		/* us closes the connection. We do bidirection shutdown handshake */
 		for(;;) {
+			kws_io_lock(kws);
 			ERR_clear_error();
 			code = SSL_shutdown(kws->ssl);
 			ssl_error = SSL_get_error(kws->ssl, code);
+			kws_io_unlock(kws);
 			if (code <= 0 && ssl_error == SSL_ERROR_WANT_READ) {
 				/* need to make sure there are no more data to read */
 				for(;;) {
-					ERR_clear_error();
-					if ((rcode = SSL_read(kws->ssl, kws->buffer, 9)) <= 0) {
-						ssl_error = SSL_get_error(kws->ssl, rcode);
+					/* The waits below are counted, a read that returns data is
+					 * not: a peer that goes on sending and never answers has
+					 * one for every pass. This ends it. */
+					if (ks_time_now() >= deadline) {
+						goto end;
+					}
+
+					if (kws_ssl_read(kws, drain, sizeof(drain), &ssl_error, 1) <= 0) {
 						if (ssl_error == SSL_ERROR_ZERO_RETURN) {
 							break;
 						} else if (SSL_IO_ERROR(ssl_error)) {
@@ -1214,6 +1606,10 @@ KS_DECLARE(ks_ssize_t) kws_close(kws_t *kws, int16_t reason)
 	}
 
  end:
+	/* No other thread is inside an SSL or socket call while the socket goes:
+	 * once closed, its number can be handed to a new socket. */
+	kws_io_lock(kws);
+
 	/* restore to blocking here, so any further read/writes will block */
 	restore_socket(kws->sock);
 
@@ -1232,6 +1628,9 @@ KS_DECLARE(ks_ssize_t) kws_close(kws_t *kws, int16_t reason)
 	}
 
 	kws->sock = KS_SOCK_INVALID;
+
+	kws_io_unlock(kws);
+	kws_write_unlock(kws);
 
 	return reason * -1;
 
@@ -1369,7 +1768,7 @@ KS_DECLARE(ks_ssize_t) kws_read_frame(kws_t *kws, kws_opcode_t *oc, uint8_t **da
 		return ll;
 	}
 
-	if (kws->down) {
+	if (kws_is_down(kws)) {
 		ks_log(KS_LOG_ERROR, "Read frame error because kws is down");
 		return -1;
 	}
@@ -1653,7 +2052,21 @@ KS_DECLARE(ks_ssize_t) kws_write_frame(kws_t *kws, kws_opcode_t oc, const void *
 	ks_ssize_t raw_ret = 0;
 	int mask = (kws->flags & KWS_FLAG_DONTMASK) ? 0 : 1;
 
-	if (kws->down) {
+	/* None once kws_close() has begun, which may be on another thread, and none
+	 * before the handshake is complete: on a kws that does not block,
+	 * kws_read_frame() is still doing it, maybe on another thread, and a frame
+	 * cannot go before the upgrade request anyway. Checked before write_mutex
+	 * too: a close holds it until it is done, and a write is not to wait for
+	 * that just to fail. */
+	if (!kws_is_open(kws)) {
+		return -1;
+	}
+
+	/* One frame at a time. */
+	kws_write_lock(kws);
+
+	if (!kws_is_open(kws)) {
+		kws_write_unlock(kws);
 		return -1;
 	}
 
@@ -1715,6 +2128,8 @@ KS_DECLARE(ks_ssize_t) kws_write_frame(kws_t *kws, kws_opcode_t oc, const void *
 	}
 
 	raw_ret = kws_raw_write(kws, bp, (hlen + bytes));
+
+	kws_write_unlock(kws);
 
 	if (raw_ret <= 0 || raw_ret != (ks_ssize_t) (hlen + bytes)) {
 		return raw_ret;
@@ -1864,7 +2279,24 @@ err:
 
 KS_DECLARE(int) kws_wait_sock(kws_t *kws, uint32_t ms, ks_poll_t flags)
 {
-	if (kws->sock == KS_SOCK_INVALID) return KS_POLL_ERROR;
+	ks_socket_t sock;
+	int ssl_pending = 0;
+	int cut;
+
+	/* SSL_pending() touches the SSL object another thread may be writing with.
+	 * The wait itself is outside io_mutex. */
+	kws_io_lock(kws);
+	sock = kws->sock;
+	cut = kws->write_cut;
+	if (sock != KS_SOCK_INVALID && (flags & KS_POLL_READ) && kws->ssl) {
+		ssl_pending = SSL_pending(kws->ssl) > 0;
+	}
+	kws_io_unlock(kws);
+
+	/* Closed, or left with a write that was cut and only to be closed: there
+	 * is nothing to wait for. A thread that waits to read learns it here, and
+	 * need not have anything from the peer for it. */
+	if (sock == KS_SOCK_INVALID || cut) return KS_POLL_ERROR;
 
 	/* Bytes already taken off the socket into our own buffers (handshake
 	 * leftovers, the rest of a TLS record) are readable now. They answer for READ
@@ -1874,13 +2306,13 @@ KS_DECLARE(int) kws_wait_sock(kws_t *kws, uint32_t ms, ks_poll_t flags)
 	 * gets exactly READ, as it always has. Answering READ alone told a caller
 	 * asking whether it could write that the socket was readable, for as long as
 	 * those bytes went unread. */
-	if ((flags & KS_POLL_READ) && (kws->unprocessed_buffer_len > 0 || (kws->ssl && SSL_pending(kws->ssl) > 0))) {
-		int w = (flags & KS_POLL_WRITE) ? ks_wait_sock(kws->sock, 0, KS_POLL_WRITE) : 0;
+	if ((flags & KS_POLL_READ) && (kws->unprocessed_buffer_len > 0 || ssl_pending)) {
+		int w = (flags & KS_POLL_WRITE) ? ks_wait_sock(sock, 0, KS_POLL_WRITE) : 0;
 
 		return KS_POLL_READ | ((w > 0 && (w & KS_POLL_WRITE)) ? KS_POLL_WRITE : 0);
 	}
 
-	return ks_wait_sock(kws->sock, ms, flags);
+	return ks_wait_sock(sock, ms, flags);
 }
 
 KS_DECLARE(int) kws_test_flag(kws_t *kws, kws_flag_t flag)
