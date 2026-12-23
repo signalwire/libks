@@ -48,8 +48,6 @@ jobs:
       TARGET_ARTIFACT_NAME: ${{ matrix.os }}-${{ matrix.version }}-${{ matrix.platform.name }}-public-${{ github.ref_name == 'release' && 'release' || 'unstable' }}-artifact
       UPLOAD_BUILD_ARTIFACTS: ${{ github.event_name != 'pull_request' && github.repository == 'signalwire/libks' }}
       UPLOAD_WITH_R2: true
-    secrets:
-      GH_BOT_DEPLOY_TOKEN: ${{ secrets.PAT }}
 
   deb-mirror:
     name: "DEB-MIRROR"
