@@ -128,6 +128,34 @@ KS_DECLARE(void) kws_destroy(kws_t **kwsP);
 KS_DECLARE(void) kws_set_init_callback(kws_t *kws, kws_init_callback_t callback);
 KS_DECLARE(ks_status_t) kws_connect(kws_t **kwsP, ks_json_t *params, kws_flag_t flags, ks_pool_t *pool);
 KS_DECLARE(ks_status_t) kws_connect_ex(kws_t **kwsP, ks_json_t *params, kws_flag_t flags, ks_pool_t *pool, SSL_CTX *ssl_ctx, uint32_t timeout_ms);
+/**
+ * Connect a new client over TLS, and only to a server with a valid certificate.
+ * The certificate must chain to a CA in OpenSSL's default store (SSL_CERT_FILE
+ * and SSL_CERT_DIR change where that is), be in date, and be for the host in the
+ * url: a name, or an IPv4 address. A server that fails gets no upgrade request,
+ * so nothing of the url's path and query or the headers.
+ *
+ * It fails closed. Without a wss:// url in params it does not connect. Where
+ * OpenSSL finds no CA store in its default place, as in usual Windows builds,
+ * every server is refused.
+ *
+ * It makes the kws itself: *kwsP must be NULL. Anything else, as a kws from
+ * kws_create() or one that is connected, is refused before it connects and stays
+ * as it is. The server name for TLS is set without an init callback, except for
+ * an address, which is none.
+ *
+ * The kws closes its socket, with KWS_CLOSE_SOCK in flags or without.
+ *
+ * Without KWS_BLOCK or ws_handshake_timeout_ms the handshake, and the check with
+ * it, is completed in kws_read_frame(), which fails for a server that is refused.
+ * \param[in,out]	kwsP *kwsP must be NULL; it is the new kws on success, and still NULL on failure
+ * \param[in]	params as for kws_connect_ex(); url is needed
+ * \param[in]	flags as for kws_connect_ex()
+ * \param[in]	pool the pool the kws is made in
+ * \param[in]	timeout_ms how long the TCP connect may take
+ * \return	KS_STATUS_SUCCESS, or another status when it did not connect
+ */
+KS_DECLARE(ks_status_t) kws_connect_verified(kws_t **kwsP, ks_json_t *params, kws_flag_t flags, ks_pool_t *pool, uint32_t timeout_ms);
 KS_DECLARE(ks_status_t) kws_get_buffer(kws_t *kws, char **bufP, ks_size_t *buflen);
 KS_DECLARE(ks_status_t) kws_get_cipher_name(kws_t *kws, char *name, ks_size_t name_len);
 KS_DECLARE(ks_bool_t) kws_certified_client(kws_t *kws);
