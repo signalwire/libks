@@ -632,17 +632,28 @@ static ks_json_t *tls_params(const struct tls_case *c, ks_port_t port)
 	return params;
 }
 
-/* What the server got is the request for the url, with the url's host in it and in the SNI. */
+/* What the server got is the request for the url, with the url's host in it and in
+ * the SNI, and with the headers from the params, in their order, at its end. */
 static int tls_request_right(const struct tls_case *c, const struct tls_srv *srv)
 {
-	char host_line[256], protocol_line[256];
+	char host_line[256], protocol_line[256], request_end[256] = "\r\n";
 	const char *protocol = strstr(srv->request, "\r\nSec-WebSocket-Protocol:");
+	size_t used;
+	int i;
 
+	for (i = 0; i < 2 && c->headers[i].key; i++) {
+		used = strlen(request_end);
+		ks_snprintf(request_end + used, sizeof(request_end) - used, "%s: %s\r\n", c->headers[i].key, c->headers[i].value);
+	}
+
+	used = strlen(request_end);
+	ks_snprintf(request_end + used, sizeof(request_end) - used, "\r\n");
 	ks_snprintf(host_line, sizeof(host_line), "\r\nHost: %s\r\n", c->host);
 	ks_snprintf(protocol_line, sizeof(protocol_line), "\r\nSec-WebSocket-Protocol: %s\r\n", ks_str_nil(c->protocol));
 
 	return !strncmp(srv->request, c->request_line, strlen(c->request_line)) &&
 		strstr(srv->request, host_line) &&
+		strstr(srv->request, request_end) &&
 		(c->protocol ? protocol && !strncmp(protocol, protocol_line, strlen(protocol_line)) : !protocol) &&
 		/* An address is no server name (RFC 6066, section 3): none is sent for it. */
 		!strcmp(srv->sni, strcmp(c->host, "127.0.0.1") ? c->host : "");
@@ -882,6 +893,18 @@ static const struct tls_case tls_cases[] = {
 		.name = "the request has the protocol from the params",
 		.host = "localhost", .san = "DNS:localhost", .url = "wss://localhost:%u/x?a=b:c", .protocol = "chat",
 		.request_line = "GET /x?a=b:c HTTP/1.1\r\n"
+	},
+	{
+		.name = "the request has the headers from the params",
+		.host = "localhost", .san = "DNS:localhost", .url = "wss://localhost:%u/x",
+		.headers = { { "Authorization", "Bearer abc" }, { "X-Second", "2" } },
+		.request_line = "GET /x HTTP/1.1\r\n"
+	},
+	{
+		.name = "a server with a certificate for another name gets none of the headers from the params",
+		.host = "localhost", .san = "DNS:other.example", .url = "wss://localhost:%u/x",
+		.headers = { { "Authorization", "Bearer abc" }, { "X-Second", "2" } },
+		.refused_error = X509_V_ERR_HOSTNAME_MISMATCH
 	},
 	{
 		.name = "the request for a url with a ':' in the path and the query is right",
