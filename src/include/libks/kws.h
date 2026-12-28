@@ -138,9 +138,9 @@ KS_DECLARE(ks_status_t) kws_connect_ex(kws_t **kwsP, ks_json_t *params, kws_flag
  * no upgrade request, so nothing of the url's path and query or the headers.
  *
  * It fails closed. Without a wss:// url in params it does not connect, and a url
- * with an IPv6 address, or with a user name or password, is refused. Where OpenSSL
- * finds no CA store in its default place, as in usual Windows builds, every server
- * is refused.
+ * with an IPv6 address, with a user name or password, or with a host that starts
+ * with a '.', is refused. Where OpenSSL finds no CA store in its default place, as
+ * in usual Windows builds, every server is refused.
  *
  * It makes the kws itself: *kwsP must be NULL. Anything else, as a kws from
  * kws_create() or one that is connected, is refused before it connects and stays

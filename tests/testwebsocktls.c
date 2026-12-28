@@ -68,6 +68,7 @@
 #define TLS_LOG_NO_PORT "the url's port is not a number from 1 to 65535"
 #define TLS_LOG_USERINFO "a user name or password in the url is not supported"
 #define TLS_LOG_IPV6 "IPv6 addresses in the url are not supported"
+#define TLS_LOG_DOT "a host in the url that starts with a '.' is not supported"
 #define TLS_LOG_SECOND_CHECK "Not sending a request"
 #define TLS_LOG_TIMEOUT "WS handshake timed out"
 #define TLS_LOG_NO_TLS_CONNECTION "Failed to negotiate ssl connection"
@@ -1002,6 +1003,12 @@ static const struct tls_case tls_cases[] = {
 		.name = "a name in the brackets of an IPv6 address is refused without a connection",
 		.host = "localhost", .san = "DNS:localhost", .url = "wss://[localhost]:%u/x",
 		.refused_before_connect = 1, .refused_log = TLS_LOG_IPV6
+	},
+	/* To OpenSSL the url's name is any subdomain of localhost: the certificate would do. */
+	{
+		.name = "a host that starts with a '.' is refused without a connection",
+		.host = "localhost", .san = "DNS:a.localhost", .url = "wss://.localhost:%u/x",
+		.refused_before_connect = 1, .refused_log = TLS_LOG_DOT
 	},
 	{
 		.name = "a port that nothing listens on is refused",

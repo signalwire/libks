@@ -2436,6 +2436,12 @@ KS_DECLARE(ks_status_t) kws_connect_verified(kws_t **kwsP, ks_json_t *params, kw
 		return KS_STATUS_FAIL;
 	}
 
+	/* To OpenSSL a name that starts with a '.' is any subdomain of what follows. */
+	if (*host == '.') {
+		ks_log(KS_LOG_ERROR, "Not connecting: a host in the url that starts with a '.' is not supported\n");
+		return KS_STATUS_FAIL;
+	}
+
 	if ((p = strchr(host, ':'))) {
 		*p++ = '\0';
 		port = kws_parse_port(p);
