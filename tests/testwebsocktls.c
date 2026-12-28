@@ -284,22 +284,24 @@ static X509 *tls_make_cert(EVP_PKEY *key, const char *name, const struct tls_ca 
 		return NULL;
 	}
 
-	subject = X509_get_subject_name(cert);
+	subject = X509_NAME_new();
 
 	/* 2 is X.509 version 3, the one with extensions. */
-	if (!X509_set_version(cert, 2) ||
+	if (!subject || !X509_set_version(cert, 2) ||
 		!ASN1_INTEGER_set(X509_get_serialNumber(cert), ++serial) ||
 		!X509_gmtime_adj(X509_getm_notBefore(cert), -7200) ||
 		!X509_gmtime_adj(X509_getm_notAfter(cert), expired ? -3600 : 3600) ||
 		!X509_set_pubkey(cert, key) ||
 		!X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC, (const unsigned char *)name, -1, -1, 0) ||
+		!X509_set_subject_name(cert, subject) ||
 		!X509_set_issuer_name(cert, ca ? X509_get_subject_name(ca->cert) : subject) ||
 		!(ca ? tls_add_ext(cert, NID_subject_alt_name, san) : tls_add_ext(cert, NID_basic_constraints, "critical,CA:TRUE")) ||
 		!X509_sign(cert, ca ? ca->key : key, EVP_sha256())) {
 		X509_free(cert);
-
-		return NULL;
+		cert = NULL;
 	}
+
+	X509_NAME_free(subject);
 
 	return cert;
 }
