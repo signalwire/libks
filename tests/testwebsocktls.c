@@ -126,6 +126,7 @@ struct tls_case {
 	long refused_error;             /* the X509_V_ERR_ logged for a server that is refused, or 0: */
 	const char *refused_log;        /* the text logged, or NULL */
 	const char *not_logged;         /* a text not logged, or NULL */
+	int not_copied;                 /* refused with nothing taken from the caller's pool */
 	int default_port;               /* connects to port 443, see tls_default_port_tried() */
 };
 
@@ -681,6 +682,7 @@ static int tls_run(const struct tls_case *c)
 	ks_thread_t *server_thread = NULL;
 	ks_status_t status = KS_STATUS_FAIL;
 	ks_pool_t *pool = NULL;
+	ks_size_t pool_before = 0, pool_after = 0;
 	ks_json_t *params = NULL;
 	kws_t *kws = NULL, *kws_before;
 	int connected = 0, kws_kept = 1, ready = 0, open_count = tls_open_count(), destroyed = 0, passed;
@@ -728,7 +730,10 @@ static int tls_run(const struct tls_case *c)
 	if (!c->unverified) {
 		/* Only for this thread: the server has the request too. */
 		tls_secret = c->secret;
+		/* The server's thread takes nothing from the pool: what is taken is the connect's. */
+		ks_pool_stats(pool, NULL, NULL, NULL, &pool_before);
 		status = kws_connect_verified(&kws, params, flags, pool, TLS_CONNECT_MS);
+		ks_pool_stats(pool, NULL, NULL, NULL, &pool_after);
 		tls_secret = NULL;
 	}
 
@@ -779,6 +784,10 @@ static int tls_run(const struct tls_case *c)
 		passed = 0;
 	}
 
+	if (c->not_copied && pool_after != pool_before) {
+		passed = 0;
+	}
+
 	if (c->default_port && !tls_default_port_tried()) {
 		passed = 0;
 	}
@@ -791,8 +800,8 @@ static int tls_run(const struct tls_case *c)
 	passed = passed && kws_kept && open_count == 0 && destroyed && !*tls_uncleared;
 
 	if (!passed) {
-		diag("%s: status %d, %s, %d connections, %d descriptors left open, %s, %s, SNI [%s], the server got %d bytes [%s], log [%s], freed uncleared %s", c->name, (int)status,
-			connected ? "connected" : "not connected", srv.accepted, open_count, destroyed ? "none closed twice" : "one closed twice", kws_kept ? "kws kept" : "kws lost", srv.sni, srv.received, srv.request, tls_log, *tls_uncleared ? tls_uncleared : "none");
+		diag("%s: status %d, %s, %d connections, %d descriptors left open, %s, %s, SNI [%s], the server got %d bytes [%s], log [%s], freed uncleared %s, %ld bytes taken from the pool", c->name, (int)status,
+			connected ? "connected" : "not connected", srv.accepted, open_count, destroyed ? "none closed twice" : "one closed twice", kws_kept ? "kws kept" : "kws lost", srv.sni, srv.received, srv.request, tls_log, *tls_uncleared ? tls_uncleared : "none", (long)(pool_after - pool_before));
 	}
 
 	return passed;
@@ -970,14 +979,14 @@ static const struct tls_case tls_cases[] = {
 		.refused_before_connect = 1, .refused_log = TLS_LOG_NO_ADDRESS
 	},
 	{
-		.name = "a user name in the url is refused without a connection, and not logged",
+		.name = "a user name in the url is refused without a connection, and neither copied to the pool nor logged",
 		.host = "localhost", .san = "DNS:localhost", .url = "wss://token@localhost:%u/x",
-		.refused_before_connect = 1, .refused_log = TLS_LOG_USERINFO, .not_logged = "token"
+		.refused_before_connect = 1, .refused_log = TLS_LOG_USERINFO, .not_logged = "token", .not_copied = 1
 	},
 	{
-		.name = "a user name and a password in the url are refused without a connection, and the password is not logged",
+		.name = "a user name and a password in the url are refused without a connection, and the password is neither copied to the pool nor logged",
 		.host = "localhost", .san = "DNS:localhost", .url = "wss://user:secret@localhost:%u/x",
-		.refused_before_connect = 1, .refused_log = TLS_LOG_USERINFO, .not_logged = "secret"
+		.refused_before_connect = 1, .refused_log = TLS_LOG_USERINFO, .not_logged = "secret", .not_copied = 1
 	},
 	{
 		.name = "an IPv6 address is refused without a connection",

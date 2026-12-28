@@ -2415,6 +2415,13 @@ KS_DECLARE(ks_status_t) kws_connect_verified(kws_t **kwsP, ks_json_t *params, kw
 	 * the path or the query. */
 	url += 6;
 	len = strcspn(url, "/?#");
+
+	/* What is before an '@' can be a secret: it is neither copied, looked up nor logged. */
+	if (memchr(url, '@', len)) {
+		ks_log(KS_LOG_ERROR, "Not connecting: a user name or password in the url is not supported\n");
+		return KS_STATUS_FAIL;
+	}
+
 	host = ks_pstrdup(pool, url);
 	host[len] = '\0';
 
@@ -2422,12 +2429,6 @@ KS_DECLARE(ks_status_t) kws_connect_verified(kws_t **kwsP, ks_json_t *params, kw
 	p = ks_pstrdup(pool, url + len);
 	p[strcspn(p, "#")] = '\0';
 	path = ks_psprintf(pool, "%s%s", *p == '/' ? "" : "/", p);
-
-	/* What is before an '@' can be a secret: it is neither looked up nor logged. */
-	if (strchr(host, '@')) {
-		ks_log(KS_LOG_ERROR, "Not connecting: a user name or password in the url is not supported\n");
-		return KS_STATUS_FAIL;
-	}
 
 	/* Only an IPv6 address is in brackets, and its ':' is not the port's. */
 	if (*host == '[') {
