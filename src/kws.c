@@ -2416,6 +2416,12 @@ KS_DECLARE(ks_status_t) kws_connect_verified(kws_t **kwsP, ks_json_t *params, kw
 	p[strcspn(p, "#")] = '\0';
 	path = ks_psprintf(pool, "%s%s", *p == '/' ? "" : "/", p);
 
+	/* Only an IPv6 address is in brackets, and its ':' is not the port's. */
+	if (*host == '[') {
+		ks_log(KS_LOG_ERROR, "Not connecting: IPv6 addresses in the url are not supported\n");
+		return KS_STATUS_FAIL;
+	}
+
 	if ((p = strchr(host, ':'))) {
 		*p++ = '\0';
 		port = kws_parse_port(p);

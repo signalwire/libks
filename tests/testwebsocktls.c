@@ -51,6 +51,7 @@
 #define TLS_LOG_KWS "kws_connect_verified() makes the kws itself"
 #define TLS_LOG_NO_ADDRESS "Failed to look up the host"
 #define TLS_LOG_NO_PORT "the url's port is not a number from 1 to 65535"
+#define TLS_LOG_IPV6 "IPv6 addresses in the url are not supported"
 #define TLS_LOG_SECOND_CHECK "Not sending a request"
 #define TLS_LOG_TIMEOUT "WS handshake timed out"
 #define TLS_LOG_NO_TLS_CONNECTION "Failed to negotiate ssl connection"
@@ -807,6 +808,21 @@ static const struct tls_case tls_cases[] = {
 		.name = "a url whose host has no address is refused",
 		.host = "localhost", .san = "DNS:localhost", .url = "wss://" TLS_LONG_LABEL ":%u/x",
 		.refused_before_connect = 1, .refused_log = TLS_LOG_NO_ADDRESS
+	},
+	{
+		.name = "an IPv6 address is refused without a connection",
+		.host = "localhost", .san = "DNS:localhost", .url = "wss://[::1]:%u/x",
+		.refused_before_connect = 1, .refused_log = TLS_LOG_IPV6
+	},
+	{
+		.name = "an IPv6 address without a port is refused without a connection",
+		.host = "localhost", .san = "DNS:localhost", .url = "wss://[::1]/x",
+		.refused_before_connect = 1, .refused_log = TLS_LOG_IPV6
+	},
+	{
+		.name = "a name in the brackets of an IPv6 address is refused without a connection",
+		.host = "localhost", .san = "DNS:localhost", .url = "wss://[localhost]:%u/x",
+		.refused_before_connect = 1, .refused_log = TLS_LOG_IPV6
 	},
 	{
 		.name = "a port that nothing listens on is refused",
