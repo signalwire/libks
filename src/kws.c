@@ -605,6 +605,7 @@ static int ws_client_handshake(kws_t *kws)
 					if (extra_headers) {
 						char *tmp = extra_headers;
 						extra_headers = ks_mprintf("%s%s: %s\r\n", tmp, k, v);
+						OPENSSL_cleanse(tmp, strlen(tmp) + 1);
 						ks_safe_free(tmp);
 					} else {
 						extra_headers = ks_mprintf("%s: %s\r\n", k, v);
@@ -628,10 +629,16 @@ static int ws_client_handshake(kws_t *kws)
 				kws->req_proto ? "\r\n" : "",
 				extra_headers ? extra_headers : "");
 
-	if (extra_headers) free(extra_headers);
+	/* The url's path and query and the headers can have secrets in them: these
+	 * strings are cleared before they are freed. */
+	if (extra_headers) {
+		OPENSSL_cleanse(extra_headers, strlen(extra_headers) + 1);
+		free(extra_headers);
+	}
 
 	kws_raw_write(kws, req, strlen(req));
 
+	OPENSSL_cleanse(req, strlen(req) + 1);
 	ks_safe_free(req);
 
 	ks_ssize_t bytes;

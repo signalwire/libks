@@ -39,6 +39,21 @@
 
 #ifndef _WIN32
 
+/* Whether the blocks a thread frees can be looked at, see tls_look_at_freed() */
+#ifndef __has_feature
+#define __has_feature(feature) 0
+#endif
+#if defined(__linux__) && (defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer))
+#define TLS_SEES_FREED 1
+#define TLS_ASAN 1
+#elif defined(__linux__) && defined(__GLIBC__) && !defined(__SANITIZE_THREAD__) && \
+	!__has_feature(thread_sanitizer) && !__has_feature(memory_sanitizer)
+#include <malloc.h>
+#define TLS_SEES_FREED 1
+#else
+#define TLS_SEES_FREED 0
+#endif
+
 #define TLS_CONNECT_MS 5000
 #define TLS_NO_CA "no-such-ca"
 
@@ -78,6 +93,11 @@ struct tls_ca {
 	EVP_PKEY *key;
 };
 
+struct tls_header {
+	const char *key;
+	const char *value;
+};
+
 struct tls_case {
 	const char *name;
 	const char *host;               /* the server listens on its address */
@@ -86,6 +106,8 @@ struct tls_case {
 	const char *cn;                 /* its subject's CN, or NULL for "test server" */
 	const char *url;                /* %u is the server's port; NULL gives the host and the path without a url */
 	const char *protocol;
+	struct tls_header headers[2];
+	const char *secret;             /* not to be in a block that the connect frees */
 	int created;                    /* with a kws from kws_create() */
 	kws_init_callback_t init_callback; /* set on that kws */
 	int unverified;                 /* with kws_connect_ex() */
@@ -124,6 +146,84 @@ struct tls_srv {
 static struct tls_ca trusted_ca, untrusted_ca;
 static char ca_path[512] = "";
 static char tls_log[8192];   /* the errors the client logged in this case */
+static KS_THREAD_LOCAL const char *tls_secret;   /* looked for in the blocks this thread frees, unless NULL */
+static char tls_uncleared[2048];   /* the blocks that had it in them */
+
+#if TLS_SEES_FREED
+static void tls_look_at_freed(const void *block, size_t size)
+{
+	const char *secret = tls_secret;
+	size_t used;
+
+	if (!secret || !block || !memmem(block, size, secret, strlen(secret))) {
+		return;
+	}
+
+	/* What is freed from here on is not looked at until this is done. */
+	tls_secret = NULL;
+	used = strlen(tls_uncleared);
+	snprintf(tls_uncleared + used, sizeof(tls_uncleared) - used, "[%.*s]", (int)size, (const char *)block);
+	tls_secret = secret;
+}
+
+#ifdef TLS_ASAN
+/* From sanitizer/allocator_interface.h, which not every gcc installs */
+extern int __sanitizer_install_malloc_and_free_hooks(void (*malloc_hook)(const volatile void *, size_t),
+	void (*free_hook)(const volatile void *));
+extern size_t __sanitizer_get_allocated_size(const volatile void *block);
+
+/* ASAN takes no free hook without a malloc hook. */
+static void tls_malloc_hook(const volatile void *block, size_t size)
+{
+	(void)block;
+	(void)size;
+}
+
+static void tls_free_hook(const volatile void *block)
+{
+	if (tls_secret && block) {
+		tls_look_at_freed((const void *)block, __sanitizer_get_allocated_size(block));
+	}
+}
+
+__attribute__((constructor)) static void tls_hook_install(void)
+{
+	__sanitizer_install_malloc_and_free_hooks(tls_malloc_hook, tls_free_hook);
+}
+#else
+/* glibc's own, under its other name. This free() is the one that the libraries call too. */
+extern void __libc_free(void *block);
+
+void free(void *block)
+{
+	if (tls_secret) {
+		tls_look_at_freed(block, malloc_usable_size(block));
+	}
+
+	__libc_free(block);
+}
+#endif
+#endif
+
+/* A block that is freed as it is has to be seen, or a case would pass for nothing. */
+static int tls_sees_uncleared(void)
+{
+	/* The compiler takes free() for a function that reads and writes nothing of
+	 * this file's, unless it does not know what is called. */
+	static void (*const volatile free_block)(void *) = free;
+	static const char text[] = "freed as it is";
+	char *block = ks_mprintf("%s", text);
+	int seen;
+
+	*tls_uncleared = '\0';
+	tls_secret = text;
+	free_block(block);
+	tls_secret = NULL;
+	seen = strstr(tls_uncleared, text) != NULL;
+	*tls_uncleared = '\0';
+
+	return seen;
+}
 
 static void tls_logger(const char *file, const char *func, int line, int level, const char *fmt, ...)
 {
@@ -495,7 +595,9 @@ static int tls_read_to_end(kws_t *kws)
 static ks_json_t *tls_params(const struct tls_case *c, ks_port_t port)
 {
 	ks_json_t *params = ks_json_create_object();
+	ks_json_t *headers, *header;
 	char url[256];
+	int i;
 
 	if (c->url) {
 		ks_snprintf(url, sizeof(url), c->url, (unsigned int)port);
@@ -507,6 +609,16 @@ static ks_json_t *tls_params(const struct tls_case *c, ks_port_t port)
 
 	if (c->protocol) {
 		ks_json_add_string_to_object(params, "protocol", c->protocol);
+	}
+
+	if (c->headers[0].key) {
+		headers = ks_json_add_array_to_object(params, "headers");
+
+		for (i = 0; i < 2 && c->headers[i].key; i++) {
+			header = ks_json_add_object_to_array(headers);
+			ks_json_add_string_to_object(header, "key", c->headers[i].key);
+			ks_json_add_string_to_object(header, "value", c->headers[i].value);
+		}
 	}
 
 	if (c->handshake_timeout_ms) {
@@ -561,6 +673,14 @@ static int tls_run(const struct tls_case *c)
 	int connected = 0, kws_kept = 1, ready = 0, open_count = tls_open_count(), destroyed = 0, passed;
 
 	*tls_log = '\0';
+	*tls_uncleared = '\0';
+
+	if (c->secret && !tls_sees_uncleared()) {
+		diag("a block with the secret in it was freed, and not seen");
+
+		return 0;
+	}
+
 	setenv("SSL_CERT_FILE", c->no_ca ? TLS_NO_CA : ca_path, 1);
 	setenv("SSL_CERT_DIR", TLS_NO_CA, 1);
 
@@ -593,7 +713,10 @@ static int tls_run(const struct tls_case *c)
 	kws_before = kws;
 
 	if (!c->unverified) {
+		/* Only for this thread: the server has the request too. */
+		tls_secret = c->secret;
 		status = kws_connect_verified(&kws, params, flags, pool, TLS_CONNECT_MS);
+		tls_secret = NULL;
 	}
 
 	if (!c->unverified && status != KS_STATUS_SUCCESS) {
@@ -652,11 +775,11 @@ static int tls_run(const struct tls_case *c)
 		passed = 0;
 	}
 
-	passed = passed && kws_kept && open_count == 0 && destroyed;
+	passed = passed && kws_kept && open_count == 0 && destroyed && !*tls_uncleared;
 
 	if (!passed) {
-		diag("%s: status %d, %s, %d connections, %d descriptors left open, %s, %s, SNI [%s], the server got %d bytes [%s], log [%s]", c->name, (int)status,
-			connected ? "connected" : "not connected", srv.accepted, open_count, destroyed ? "none closed twice" : "one closed twice", kws_kept ? "kws kept" : "kws lost", srv.sni, srv.received, srv.request, tls_log);
+		diag("%s: status %d, %s, %d connections, %d descriptors left open, %s, %s, SNI [%s], the server got %d bytes [%s], log [%s], freed uncleared %s", c->name, (int)status,
+			connected ? "connected" : "not connected", srv.accepted, open_count, destroyed ? "none closed twice" : "one closed twice", kws_kept ? "kws kept" : "kws lost", srv.sni, srv.received, srv.request, tls_log, *tls_uncleared ? tls_uncleared : "none");
 	}
 
 	return passed;
@@ -794,6 +917,12 @@ static const struct tls_case tls_cases[] = {
 		.name = "the request for a url with a fragment and no path is right",
 		.host = "localhost", .san = "DNS:localhost", .url = "wss://localhost:%u#/f",
 		.request_line = "GET / HTTP/1.1\r\n"
+	},
+	{
+		.name = "the strings with the headers and with the request are cleared before they are freed",
+		.host = "localhost", .san = "DNS:localhost", .url = "wss://localhost:%u/x?token=s3cret",
+		.headers = { { "X-First", "s3cret-1" }, { "X-Second", "s3cret-2" } }, .secret = "s3cret",
+		.request_line = "GET /x?token=s3cret HTTP/1.1\r\n"
 	},
 	{
 		.name = "a ws url is refused without a connection",
@@ -1043,7 +1172,9 @@ int main(void)
 	}
 
 	for (i = 0; i < count; i++) {
+		skip(tls_cases[i].secret && !TLS_SEES_FREED, 1, "%s: what is freed can't be looked at here", tls_cases[i].name);
 		ok(ready && tls_run(&tls_cases[i]), "%s", tls_cases[i].name);
+		end_skip;
 	}
 
 	sockutil_cert_remove(ca_path);
