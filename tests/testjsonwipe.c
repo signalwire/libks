@@ -23,7 +23,8 @@
 /*
  * The bundled cJSON must wipe every heap block that holds printed JSON, a
  * key or value string of a tree, a number's text or an item before it
- * releases it (libks local change).
+ * releases it, and the stack buffer print_number() prints a number into
+ * before that function returns (libks local change).
  *
  * The test compiles cJSON.c itself to reach the static global_hooks and
  * install its own allocator. It defines what libks2 gets as private
@@ -37,16 +38,100 @@
  * but an archive member is linked only for a symbol still undefined, and
  * every symbol of cJSON.c and ks_json.c is defined here.
  */
+
+/* every system header cJSON.c includes comes first, so none is read with memset and sprintf redefined below */
+#include <string.h>
+#include <stdio.h>
+#include <math.h>
+#include <stdlib.h>
+#include <limits.h>
+#include <ctype.h>
+#include <float.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* size of number_buffer in print_number() */
+#define NUMBER_BUFFER_SIZE 26
+
+/* Checks and failure injection are on only between arm() and disarm(), around the call under test. */
+static int armed;
+/* the last sprintf call of cJSON.c while armed: its buffer (0: no call yet), format and text length */
+static uintptr_t sprintf_buffer;
+static const char *sprintf_format;
+static size_t sprintf_length;
+static int sprintf_calls;
+/* what sprintf returns to cJSON.c while armed instead of the text length (0: the text length) */
+static int forced_sprintf_result;
+/* the buffer of the last sprintf call was zeroed while it held that call's text */
+static int sprintf_buffer_wiped;
+
+/*
+ * cJSON.c is compiled with its sprintf calls going to test_sprintf() and its
+ * pointer to memset set to test_memset(). They see print_number()'s stack
+ * buffer while the function still runs; after it returned the buffer can't be
+ * read. A wipe counts only when it goes through that pointer: direct memset
+ * calls, which the compiler may drop, go to plain_memset().
+ */
+static int test_sprintf(char *buffer, const char *format, ...)
+{
+	va_list args;
+	int length;
+
+	va_start(args, format);
+	length = vsprintf(buffer, format, args);
+	va_end(args);
+
+	if (!armed) {
+		return length;
+	}
+
+	sprintf_buffer = (uintptr_t)buffer;
+	sprintf_format = format;
+	sprintf_length = length > 0 ? (size_t)length : 0;
+	sprintf_calls++;
+	sprintf_buffer_wiped = 0;
+
+	return forced_sprintf_result != 0 ? forced_sprintf_result : length;
+}
+
+/*
+ * The buffer is matched by its address: the heap buffers cJSON.c wipes can
+ * hold the same text.
+ */
+static void *test_memset(void *pointer, int value, size_t size)
+{
+	if (armed && sprintf_buffer != 0 && (uintptr_t)pointer == sprintf_buffer && value == 0 &&
+		size >= NUMBER_BUFFER_SIZE && sprintf_length > 0 && strlen(pointer) == sprintf_length) {
+		sprintf_buffer_wiped = 1;
+	}
+
+	return memset(pointer, value, size);
+}
+
+static void *plain_memset(void *pointer, int value, size_t size)
+{
+	return memset(pointer, value, size);
+}
+
 #define CJSON_HIDE_SYMBOLS 1
 #define CJSON_NESTING_LIMIT 64
+/*
+ * memset without parentheses, in the initialiser of cJSON.c's pointer, becomes
+ * test_memset; a direct call memset(...) becomes plain_memset(...)
+ */
+#undef memset
+#define memset test_memset
+#define test_memset(pointer, value, size) plain_memset(pointer, value, size)
+#undef sprintf
+#define sprintf test_sprintf
 #include "../src/include/cJSON/cJSON.c"
+#undef memset
+#undef test_memset
+#undef sprintf
 #define KS_DECLARE_STATIC 1
 #include "../src/ks_json.c"
 
-#include <stddef.h>
-#include <stdlib.h>
-#include <string.h>
-#include <stdio.h>
 #include "tap.h"
 
 #define SECRET "user:s3cret-Pa55"
@@ -65,8 +150,6 @@ typedef union block_header {
 	void *align_pointer;
 } block_header;
 
-/* Checks and failure injection are on only between arm() and disarm(), around the call under test. */
-static int armed;
 /* fail the Nth allocate or reallocate call while armed (0: never) */
 static int fail_at;
 static int alloc_calls;
@@ -197,12 +280,18 @@ static void arm(int fail_at_call)
 	releases = 0;
 	nonzero_releases = 0;
 	last_release_nonzero = 0;
+	sprintf_buffer = 0;
+	sprintf_format = NULL;
+	sprintf_length = 0;
+	sprintf_calls = 0;
+	sprintf_buffer_wiped = 0;
 	armed = 1;
 }
 
 static void disarm(void)
 {
 	armed = 0;
+	forced_sprintf_result = 0;
 }
 
 /* no byte other than zero after the first NUL of a string, up to the end of its test block */
@@ -439,6 +528,97 @@ static void test_print_buffered_prebuffer_zero(const char *mode)
 
 	test_free(out);
 	kJSON_Delete(root);
+}
+
+typedef struct number_case {
+	const char *json;
+	const char *printed;
+	/* the format of the last sprintf call and the number of calls show which branch printed the number */
+	const char *format;
+	int calls;
+} number_case;
+
+/* one number for each format print_number() uses */
+static const number_case number_cases[] = {
+	{ "1e999", "null", "null", 1 },
+	{ "2147483647", "2147483647", "%d", 1 },
+	{ SECRET_NUMBER ".5", SECRET_NUMBER ".500000", "%lf", 1 },
+	{ SECRET_NUMBER, SECRET_NUMBER, "%lld", 1 },
+	{ "12345678901234500000", "1.23456789012345e+19", "%1.15g", 1 },
+	{ "18446744073709551616", "1.8446744073709552e+19", "%1.17g", 2 },
+};
+
+static void test_print_number(const char *mode, const number_case *number)
+{
+	kJSON *item = parse_or_bail(number->json);
+	char out[64] = "";
+	kJSON_bool printed;
+
+	arm(0);
+	printed = kJSON_PrintPreallocated(item, out, sizeof(out), false);
+	disarm();
+
+	is(printed ? out : NULL, number->printed, "%s, print number %s: output unchanged (control)", mode, number->json);
+	is(sprintf_format, number->format, "%s, print number %s: last format (control)", mode, number->json);
+	ok(sprintf_calls == number->calls, "%s, print number %s: %d sprintf calls (control)", mode, number->json,
+	   sprintf_calls);
+	ok(sprintf_buffer_wiped, "%s, print number %s: stack buffer wiped before return", mode, number->json);
+
+	kJSON_Delete(item);
+}
+
+/* the caller's buffer is too small for the number, and ensure() can't grow it */
+static void test_print_number_preallocated_too_small(const char *mode)
+{
+	kJSON *item = parse_or_bail(SECRET_NUMBER);
+	char out[8] = "";
+	kJSON_bool printed;
+
+	arm(0);
+	printed = kJSON_PrintPreallocated(item, out, sizeof(out), false);
+	disarm();
+
+	ok(!printed, "%s, print number, preallocated buffer too small: print fails (control)", mode);
+	ok(sprintf_buffer_wiped, "%s, print number, preallocated buffer too small: stack buffer wiped before return",
+	   mode);
+
+	kJSON_Delete(item);
+}
+
+/* ensure() can't allocate the grown buffer for the number: the second allocation call fails */
+static void test_print_number_grow_failure(const char *mode)
+{
+	kJSON *item = parse_or_bail(SECRET_NUMBER);
+	char *out;
+
+	arm(2);
+	out = kJSON_PrintBuffered(item, 8, false);
+	disarm();
+
+	ok(out == NULL, "%s, print number, growth allocation fails: print fails (control)", mode);
+	ok(fired, "%s, print number, growth allocation fails: injected failure fired (control)", mode);
+	ok(sprintf_buffer_wiped, "%s, print number, growth allocation fails: stack buffer wiped before return", mode);
+
+	test_free(out);
+	kJSON_Delete(item);
+}
+
+/* sprintf reports an error or a text that does not fit; the text it wrote does fit */
+static void test_print_number_bad_length(const char *mode, int result)
+{
+	kJSON *item = parse_or_bail(SECRET_NUMBER);
+	char out[64] = "";
+	kJSON_bool printed;
+
+	forced_sprintf_result = result;
+	arm(0);
+	printed = kJSON_PrintPreallocated(item, out, sizeof(out), false);
+	disarm();
+
+	ok(!printed, "%s, print number, sprintf returns %d: print fails (control)", mode, result);
+	ok(sprintf_buffer_wiped, "%s, print number, sprintf returns %d: stack buffer wiped before return", mode, result);
+
+	kJSON_Delete(item);
 }
 
 /*
@@ -1043,6 +1223,21 @@ static void run_tree_cases(const char *mode)
 	test_replace_item_self(mode);
 }
 
+/* print_number() does not depend on the reallocate hook, so these run with the custom hooks only. */
+static void run_number_cases(const char *mode)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof(number_cases) / sizeof(number_cases[0]); i++) {
+		test_print_number(mode, &number_cases[i]);
+	}
+	test_print_number_preallocated_too_small(mode);
+	test_print_number_grow_failure(mode);
+	test_print_number_bad_length(mode, -1);
+	/* one more than the text length the buffer holds with its NUL */
+	test_print_number_bad_length(mode, NUMBER_BUFFER_SIZE);
+}
+
 static void run_cases(const char *mode)
 {
 	test_print_growth(mode, true);
@@ -1059,7 +1254,7 @@ int main(int argc, char **argv)
 	const char *realloc_mode = "default hooks (moving realloc model)";
 	const char *custom_mode = "custom hooks";
 
-	plan(149);
+	plan(182);
 
 	memset(pad, 'a', PAD_LENGTH);
 	pad[PAD_LENGTH] = '\0';
@@ -1074,6 +1269,7 @@ int main(int argc, char **argv)
 	install_hooks(0);
 	run_cases(custom_mode);
 	run_tree_cases(custom_mode);
+	run_number_cases(custom_mode);
 
 	kJSON_InitHooks(NULL);
 
