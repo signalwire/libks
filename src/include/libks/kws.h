@@ -132,12 +132,15 @@ KS_DECLARE(ks_status_t) kws_connect_ex(kws_t **kwsP, ks_json_t *params, kws_flag
  * Connect a new client over TLS, and only to a server with a valid certificate.
  * The certificate must chain to a CA in OpenSSL's default store (SSL_CERT_FILE
  * and SSL_CERT_DIR change where that is), be in date, and be for the host in the
- * url: a name, or an IPv4 address. A server that fails gets no upgrade request,
- * so nothing of the url's path and query or the headers.
+ * url: a name, or an IPv4 address. The host is looked for among the certificate's
+ * subject alternative names, not its subject CN, and a wildcard counts only as the
+ * whole first label (*.example.com, not w*.example.com). A server that fails gets
+ * no upgrade request, so nothing of the url's path and query or the headers.
  *
- * It fails closed. Without a wss:// url in params it does not connect. Where
- * OpenSSL finds no CA store in its default place, as in usual Windows builds,
- * every server is refused.
+ * It fails closed. Without a wss:// url in params it does not connect, and a url
+ * with an IPv6 address, or with a user name or password, is refused. Where OpenSSL
+ * finds no CA store in its default place, as in usual Windows builds, every server
+ * is refused.
  *
  * It makes the kws itself: *kwsP must be NULL. Anything else, as a kws from
  * kws_create() or one that is connected, is refused before it connects and stays
@@ -148,6 +151,21 @@ KS_DECLARE(ks_status_t) kws_connect_ex(kws_t **kwsP, ks_json_t *params, kws_flag
  *
  * Without KWS_BLOCK or ws_handshake_timeout_ms the handshake, and the check with
  * it, is completed in kws_read_frame(), which fails for a server that is refused.
+ *
+ * How long each step waits for a server that does not answer:
+ * - The name lookup has no limit of its own.
+ * - timeout_ms is for the TCP connect alone.
+ * - The TLS handshake ends
+ *   - with ws_handshake_timeout_ms in params, and KWS_BLOCK or not: after that
+ *     time, but after about 5 s at most;
+ *   - with KWS_BLOCK alone: after about 50 s;
+ *   - without either: after 5000 calls of kws_read_frame().
+ * - The wait for the answer to the upgrade request then ends after about 10 s
+ *   without data from the server. The answer has to come in one part: one that
+ *   comes in several can fail, and each part starts the wait again.
+ *   ws_handshake_timeout_ms does not shorten it, and kws_read_frame() waits that
+ *   long also on a kws that does not block. To close the connection then takes up
+ *   to 1 s more.
  * \param[in,out]	kwsP *kwsP must be NULL; it is the new kws on success, and still NULL on failure
  * \param[in]	params as for kws_connect_ex(); url is needed
  * \param[in]	flags as for kws_connect_ex()
