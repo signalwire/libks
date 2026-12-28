@@ -2343,6 +2343,10 @@ static SSL_CTX *kws_create_verifying_ssl_ctx(const char *host)
 	SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, kws_log_refused_certificate);
 	param = SSL_CTX_get0_param(ssl_ctx);
 
+	/* A name counts only as a subject alternative name, and a wildcard only as a
+	 * whole label. */
+	X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
+
 	/* An address is looked for among the certificate's addresses, not its names. */
 	if (kws_host_is_address(host)) {
 		ready = X509_VERIFY_PARAM_set1_ip_asc(param, host);

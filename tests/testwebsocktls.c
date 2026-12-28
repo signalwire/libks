@@ -81,6 +81,7 @@ struct tls_case {
 	const char *host;               /* the server listens on its address */
 	tls_cert_t cert;
 	const char *san;                /* what the certificate is for */
+	const char *cn;                 /* its subject's CN, or NULL for "test server" */
 	const char *url;                /* %u is the server's port; NULL gives the host and the path without a url */
 	const char *protocol;
 	int created;                    /* with a kws from kws_create() */
@@ -169,8 +170,8 @@ static int tls_add_ext(X509 *cert, int nid, const char *value)
 	return added;
 }
 
-/* ca: who signs it, NULL for a CA certificate that signs itself. Its name is not
- * one the client connects to: only san is to count. */
+/* ca: who signs it, NULL for a CA certificate that signs itself. name is the
+ * subject's CN, which is not to count: only san is. */
 static X509 *tls_make_cert(EVP_PKEY *key, const char *name, const struct tls_ca *ca, const char *san, int expired)
 {
 	static long serial = 0;
@@ -245,7 +246,7 @@ static int tls_srv_sni(SSL *ssl, int *alert, void *arg)
 	return SSL_TLSEXT_ERR_OK;
 }
 
-static SSL_CTX *tls_srv_ctx(struct tls_srv *srv, tls_cert_t type, const char *san)
+static SSL_CTX *tls_srv_ctx(struct tls_srv *srv, tls_cert_t type, const char *san, const char *cn)
 {
 	SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_server_method());
 	EVP_PKEY *key = NULL;
@@ -264,7 +265,7 @@ static SSL_CTX *tls_srv_ctx(struct tls_srv *srv, tls_cert_t type, const char *sa
 	}
 
 	ready = (key = tls_make_key()) &&
-		(cert = tls_make_cert(key, "test server", type == TLS_CERT_UNTRUSTED ? &untrusted_ca : &trusted_ca, san, type == TLS_CERT_EXPIRED)) &&
+		(cert = tls_make_cert(key, cn ? cn : "test server", type == TLS_CERT_UNTRUSTED ? &untrusted_ca : &trusted_ca, san, type == TLS_CERT_EXPIRED)) &&
 		SSL_CTX_use_certificate(ssl_ctx, cert) &&
 		SSL_CTX_use_PrivateKey(ssl_ctx, key);
 
@@ -569,7 +570,7 @@ static int tls_run(const struct tls_case *c)
 	data.srv = &srv;
 	data.no_cert = c->cert == TLS_CERT_NONE;
 
-	if ((srv.sock = tls_listen(c->host)) == KS_SOCK_INVALID || !(srv.ssl_ctx = tls_srv_ctx(&srv, c->cert, c->san)) ||
+	if ((srv.sock = tls_listen(c->host)) == KS_SOCK_INVALID || !(srv.ssl_ctx = tls_srv_ctx(&srv, c->cert, c->san, c->cn)) ||
 		ks_thread_create(&server_thread, tls_srv_thread, &data, pool) != KS_STATUS_SUCCESS) {
 		diag("could not start the server");
 		goto end;
@@ -681,6 +682,11 @@ static const struct tls_case tls_cases[] = {
 		.refused_error = X509_V_ERR_HOSTNAME_MISMATCH
 	},
 	{
+		.name = "a server with the url's name only as the CN of its certificate is refused",
+		.host = "localhost", .san = "IP:127.0.0.9", .cn = "localhost", .url = "wss://localhost:%u/x",
+		.refused_error = X509_V_ERR_HOSTNAME_MISMATCH
+	},
+	{
 		.name = "a server with a certificate for another address is refused",
 		.host = "127.0.0.1", .san = "IP:127.0.0.2", .url = "wss://127.0.0.1:%u/x",
 		.refused_error = X509_V_ERR_IP_ADDRESS_MISMATCH
@@ -705,6 +711,11 @@ static const struct tls_case tls_cases[] = {
 	{
 		.name = "a server with a certificate for a wildcard below the url's name is refused",
 		.host = "127.0.1", .san = "DNS:*.127.0.1", .url = "wss://127.0.1:%u/x",
+		.refused_error = X509_V_ERR_HOSTNAME_MISMATCH
+	},
+	{
+		.name = "a server with a certificate for a wildcard that is only a part of a label is refused",
+		.host = "127.0.1", .san = "DNS:1*.0.1", .url = "wss://127.0.1:%u/x",
 		.refused_error = X509_V_ERR_HOSTNAME_MISMATCH
 	},
 	{
