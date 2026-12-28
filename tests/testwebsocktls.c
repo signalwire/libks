@@ -51,6 +51,7 @@
 #define TLS_LOG_KWS "kws_connect_verified() makes the kws itself"
 #define TLS_LOG_NO_ADDRESS "Failed to look up the host"
 #define TLS_LOG_NO_PORT "the url's port is not a number from 1 to 65535"
+#define TLS_LOG_USERINFO "a user name or password in the url is not supported"
 #define TLS_LOG_IPV6 "IPv6 addresses in the url are not supported"
 #define TLS_LOG_SECOND_CHECK "Not sending a request"
 #define TLS_LOG_TIMEOUT "WS handshake timed out"
@@ -765,6 +766,11 @@ static const struct tls_case tls_cases[] = {
 		.request_line = "GET /a:b/c?d=e:f HTTP/1.1\r\n"
 	},
 	{
+		.name = "the request for a url with an '@' in the path and the query is right",
+		.host = "localhost", .san = "DNS:localhost", .url = "wss://localhost:%u/a@b?c=d@e",
+		.request_line = "GET /a@b?c=d@e HTTP/1.1\r\n"
+	},
+	{
 		.name = "the request for a url without a path is right",
 		.host = "localhost", .san = "DNS:localhost", .url = "wss://localhost:%u",
 		.request_line = "GET / HTTP/1.1\r\n"
@@ -808,6 +814,16 @@ static const struct tls_case tls_cases[] = {
 		.name = "a url whose host has no address is refused",
 		.host = "localhost", .san = "DNS:localhost", .url = "wss://" TLS_LONG_LABEL ":%u/x",
 		.refused_before_connect = 1, .refused_log = TLS_LOG_NO_ADDRESS
+	},
+	{
+		.name = "a user name in the url is refused without a connection, and not logged",
+		.host = "localhost", .san = "DNS:localhost", .url = "wss://token@localhost:%u/x",
+		.refused_before_connect = 1, .refused_log = TLS_LOG_USERINFO, .not_logged = "token"
+	},
+	{
+		.name = "a user name and a password in the url are refused without a connection, and the password is not logged",
+		.host = "localhost", .san = "DNS:localhost", .url = "wss://user:secret@localhost:%u/x",
+		.refused_before_connect = 1, .refused_log = TLS_LOG_USERINFO, .not_logged = "secret"
 	},
 	{
 		.name = "an IPv6 address is refused without a connection",
