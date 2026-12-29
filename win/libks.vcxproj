@@ -48,7 +48,7 @@
   <PropertyGroup Label="UserMacros" />
   <Target Name="Build">
     <MakeDir Directories="../build-$(Platform)" />
-    <Exec Command="cmake .. -DCMAKE_GENERATOR_PLATFORM=$(Platform) -DOPENSSL_INCLUDE_DIR=$(BaseDir)openssl-$(OpenSSLVersion)/include_$(OpenSSLPlatform)/;$(BaseDir)openssl-$(OpenSSLVersion)/include/ -DOPENSSL_LIBRARIES=$(BaseDir)openssl-$(OpenSSLVersion)/binaries/$(Platform)/$(Configuration)/lib -DOPENSSL_ROOT=$(BaseDir)openssl-$(OpenSSLVersion)/binaries/$(Platform)/$(Configuration)/ -T $(DefaultPlatformToolset)" WorkingDirectory="../build-$(Platform)" />
+    <Exec Command="cmake --fresh .. -DCMAKE_GENERATOR_PLATFORM=$(Platform) -DOPENSSL_INCLUDE_DIR=$(OpenSSLLibDir)/include_$(OpenSSLPlatform)/;$(OpenSSLLibDir)/include/ -DOPENSSL_ROOT=$(OpenSSLLibDir)/binaries/$(Platform)/$(Configuration)/ -DOPENSSL_USE_STATIC_LIBS=ON -T $(DefaultPlatformToolset)" WorkingDirectory="../build-$(Platform)" />
     <MsBuild Projects="$(libksLibDir)\build-$(Platform)\ks2.vcxproj" Properties="Configuration=$(Configuration);Platform=$(Platform)" />
   </Target>
 </Project>

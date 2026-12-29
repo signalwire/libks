@@ -4,6 +4,9 @@ Win32/*
 x64/*
 out/*
 7za*.exe
+7zr.exe
+7za/
+7z*-extra.7z
 openssl-*.zip
 openssl-*/
 Debug/
