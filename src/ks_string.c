@@ -369,7 +369,10 @@ static unsigned int separate_string_char_delim(char *buf, char delim, char **arr
 		case FIND_DELIM:
 			/* escaped characters are copied verbatim to the destination string */
 			if (*ptr == ESCAPE_META) {
-				++ptr;
+				/* a trailing escape has no character to skip */
+				if (*(ptr + 1)) {
+					++ptr;
+				}
 			} else if (*ptr == '\'' && (inside_quotes || ((ptr+1) && strchr(ptr+1, '\'')))) {
 				inside_quotes = (1 - inside_quotes);
 			} else if (*ptr == delim && !inside_quotes) {
@@ -421,7 +424,10 @@ static unsigned int separate_string_blank_delim(char *buf, char **array, unsigne
 
 		case FIND_DELIM:
 			if (*ptr == ESCAPE_META) {
-				++ptr;
+				/* a trailing escape has no character to skip */
+				if (*(ptr + 1)) {
+					++ptr;
+				}
 			} else if (*ptr == '\'') {
 				inside_quotes = (1 - inside_quotes);
 			} else if (*ptr == ' ' && !inside_quotes) {

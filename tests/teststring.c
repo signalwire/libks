@@ -68,8 +68,44 @@ static void test_human_size()
 	}
 }
 
+/* A backslash as the last character is a literal: the split ends at the terminator and leaves what follows it alone */
+static int check_trailing_escape(const char *text, size_t text_size, char delim, const char *first, const char *second)
+{
+	char buf[64];
+	char *argv[8] = { 0 };
+	size_t end = strlen(text);
+	unsigned int argc;
+	int passed = 1;
+
+	memcpy(buf, text, text_size);
+
+	argc = ks_separate_string(buf, delim, argv, 8);
+
+	printf("Checking the split of \"%s\" at '%c'\n", text, delim);
+	passed &= ok(argc == 2);
+	passed &= ok(argv[0] && !strcmp(argv[0], first));
+	passed &= ok(argv[1] && !strcmp(argv[1], second));
+	passed &= ok(!memcmp(buf + end, text + end, text_size - end));
+
+	return passed;
+}
+
+static int test_separate_string_trailing_escape()
+{
+	static const char colons[] = "one:two\\\0three:four";
+	static const char spaces[] = "one two\\\0three four";
+	int passed = 1;
+
+	passed &= check_trailing_escape(colons, sizeof(colons), ':', "one", "two\\");
+	passed &= check_trailing_escape(spaces, sizeof(spaces), ' ', "one", "two\\");
+
+	return passed;
+}
+
 int main(int argc, char **argv)
 {
 	ks_init();
 	test_human_size();
+
+	return test_separate_string_trailing_escape() ? 0 : 1;
 }
