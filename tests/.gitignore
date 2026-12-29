@@ -12,6 +12,7 @@ testsock2
 testwebsock
 testwebsock2
 testwebsockframes
+testwebsocktls
 testdht
 testlog
 testdht_net

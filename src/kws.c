@@ -126,6 +126,9 @@ struct kws_s {
 	 * blocked in the kernel inside SSL_read() would hold io_mutex, and no other
 	 * thread could write until the peer sent something. */
 	int io_blocks;
+
+	/* Made by kws_connect_verified(), and by nothing else. */
+	int verify_peer;
 };
 
 /* Blocking mode waits for the socket this long at a time, then looks at the kws again. */
@@ -602,6 +605,7 @@ static int ws_client_handshake(kws_t *kws)
 					if (extra_headers) {
 						char *tmp = extra_headers;
 						extra_headers = ks_mprintf("%s%s: %s\r\n", tmp, k, v);
+						OPENSSL_cleanse(tmp, strlen(tmp) + 1);
 						ks_safe_free(tmp);
 					} else {
 						extra_headers = ks_mprintf("%s: %s\r\n", k, v);
@@ -625,10 +629,16 @@ static int ws_client_handshake(kws_t *kws)
 				kws->req_proto ? "\r\n" : "",
 				extra_headers ? extra_headers : "");
 
-	if (extra_headers) free(extra_headers);
+	/* The url's path and query and the headers can have secrets in them: these
+	 * strings are cleared before they are freed. */
+	if (extra_headers) {
+		OPENSSL_cleanse(extra_headers, strlen(extra_headers) + 1);
+		free(extra_headers);
+	}
 
 	kws_raw_write(kws, req, strlen(req));
 
+	OPENSSL_cleanse(req, strlen(req) + 1);
 	ks_safe_free(req);
 
 	ks_ssize_t bytes;
@@ -998,6 +1008,28 @@ static int __log_ssl_errors(const char *err, size_t len, void *u)
 	return 0;
 }
 
+static int kws_host_is_address(const char *host)
+{
+	struct in_addr ip;
+
+	return ks_inet_pton(AF_INET, host, &ip) == 1;
+}
+
+/* SSL_connect() fails for a server that is refused. This does not rely on it. */
+static int kws_peer_is_verified(kws_t *kws)
+{
+	X509 *cert = SSL_get_peer_certificate(kws->ssl);
+	int verified = cert && SSL_get_verify_result(kws->ssl) == X509_V_OK;
+
+	X509_free(cert);
+
+	if (!verified) {
+		ks_log(KS_LOG_ERROR, "Not sending a request: the server's certificate was not verified\n");
+	}
+
+	return verified;
+}
+
 static int establish_client_logical_layer(kws_t *kws)
 {
 
@@ -1025,8 +1057,11 @@ static int establish_client_logical_layer(kws_t *kws)
 			if (kws->init_callback) kws->init_callback(kws, kws->ssl);
 		}
 
-		/* Provide the server name, allowing SNI to work. */
-		SSL_set_tlsext_host_name(kws->ssl, kws->req_host);
+		/* Provide the server name, allowing SNI to work. kws_connect_verified()
+		 * sends no address as one (RFC 6066, section 3). */
+		if (!kws->verify_peer || !kws_host_is_address(kws->req_host)) {
+			SSL_set_tlsext_host_name(kws->ssl, kws->req_host);
+		}
 
 		do {
 			ERR_clear_error();
@@ -1069,10 +1104,19 @@ static int establish_client_logical_layer(kws_t *kws)
 		}
 	}
 
+	if (kws->verify_peer && !kws_peer_is_verified(kws)) {
+		return -1;
+	}
+
 	while (!kws_is_down(kws) && !kws->handshake) {
 		int r = ws_client_handshake(kws);
 
 		if (r < 0) {
+			if (kws->verify_peer) {
+				/* kws_destroy() does not close the socket of a kws that is down. */
+				kws_close(kws, WS_NONE);
+			}
+
 			kws_set_down(kws);
 			return -1;
 		}
@@ -1243,7 +1287,10 @@ KS_DECLARE(ks_status_t) kws_init_ex(kws_t **kwsP, ks_socket_t sock, SSL_CTX *ssl
 		kws->block = WS_BLOCK;
 	}
 
-	if (client_data) {
+	if (kws->verify_peer) {
+		/* kws_connect_verified() has set req_uri, req_host and req_proto. */
+		kws->type = KWS_CLIENT;
+	} else if (client_data) {
 		char *p = NULL;
 		kws->req_uri = ks_pstrdup(pool, client_data);
 
@@ -2285,6 +2332,173 @@ err:
 	}
 
 	return status;
+}
+
+/* Only logs why: the answer stays OpenSSL's. */
+static int kws_log_refused_certificate(int verified, X509_STORE_CTX *store_ctx)
+{
+	if (!verified) {
+		ks_log(KS_LOG_ERROR, "The server's certificate is not valid: %s\n", X509_verify_cert_error_string(X509_STORE_CTX_get_error(store_ctx)));
+	}
+
+	return verified;
+}
+
+/* A context whose connections fail in the TLS handshake unless the server's
+ * certificate is valid and for the host. */
+static SSL_CTX *kws_create_verifying_ssl_ctx(const char *host)
+{
+	SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_client_method());
+	X509_VERIFY_PARAM *param;
+	int ready;
+
+	if (!ssl_ctx) {
+		ks_log(KS_LOG_ERROR, "Failed to initiate SSL context with ssl error [%lu].\n", ERR_peek_error());
+		return NULL;
+	}
+
+	SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, kws_log_refused_certificate);
+	param = SSL_CTX_get0_param(ssl_ctx);
+
+	/* A name counts only as a subject alternative name, and a wildcard only as a
+	 * whole label. */
+	X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
+
+	/* An address is looked for among the certificate's addresses, not its names. */
+	if (kws_host_is_address(host)) {
+		ready = X509_VERIFY_PARAM_set1_ip_asc(param, host);
+	} else {
+		ready = X509_VERIFY_PARAM_set1_host(param, host, 0);
+	}
+
+	if (!ready || !SSL_CTX_set_default_verify_paths(ssl_ctx)) {
+		ks_log(KS_LOG_ERROR, "Failed to set up the check of the certificate of [%s]\n", host);
+		SSL_CTX_free(ssl_ctx);
+		return NULL;
+	}
+
+	return ssl_ctx;
+}
+
+/* An empty port is the default one. 0 for what is no port. */
+static ks_port_t kws_parse_port(const char *port)
+{
+	unsigned long value;
+
+	if (!*port) {
+		return 443;
+	}
+
+	if (port[strspn(port, "0123456789")]) {
+		return 0;
+	}
+
+	value = strtoul(port, NULL, 10);
+
+	return value > 65535 ? 0 : (ks_port_t)value;
+}
+
+KS_DECLARE(ks_status_t) kws_connect_verified(kws_t **kwsP, ks_json_t *params, kws_flag_t flags, ks_pool_t *pool, uint32_t timeout_ms)
+{
+	const char *url = ks_json_get_object_string(params, "url", NULL);
+	ks_sockaddr_t addr = { 0 };
+	ks_socket_t sock;
+	ks_port_t port = 443;
+	SSL_CTX *ssl_ctx;
+	ks_size_t len;
+	char *host, *path, *p;
+	kws_t *kws;
+
+	/* The init callback of a kws could change what is checked, and a kws that is
+	 * connected would not be checked again. */
+	if (*kwsP) {
+		ks_log(KS_LOG_ERROR, "Not connecting: kws_connect_verified() makes the kws itself\n");
+		return KS_STATUS_FAIL;
+	}
+
+	if (!url || strncmp(url, "wss://", 6)) {
+		ks_log(KS_LOG_ERROR, "Not connecting without a wss:// url: the server's certificate is to be verified\n");
+		return KS_STATUS_FAIL;
+	}
+
+	/* The host and port end at the first of these: a ':' behind it is part of
+	 * the path or the query. */
+	url += 6;
+	len = strcspn(url, "/?#");
+
+	/* What is before an '@' can be a secret: it is neither copied, looked up nor logged. */
+	if (memchr(url, '@', len)) {
+		ks_log(KS_LOG_ERROR, "Not connecting: a user name or password in the url is not supported\n");
+		return KS_STATUS_FAIL;
+	}
+
+	host = ks_pstrdup(pool, url);
+	host[len] = '\0';
+
+	/* A fragment is not for the server (RFC 6455, section 3). */
+	p = ks_pstrdup(pool, url + len);
+	p[strcspn(p, "#")] = '\0';
+	path = ks_psprintf(pool, "%s%s", *p == '/' ? "" : "/", p);
+
+	/* Only an IPv6 address is in brackets, and its ':' is not the port's. */
+	if (*host == '[') {
+		ks_log(KS_LOG_ERROR, "Not connecting: IPv6 addresses in the url are not supported\n");
+		return KS_STATUS_FAIL;
+	}
+
+	/* To OpenSSL a name that starts with a '.' is any subdomain of what follows. */
+	if (*host == '.') {
+		ks_log(KS_LOG_ERROR, "Not connecting: a host in the url that starts with a '.' is not supported\n");
+		return KS_STATUS_FAIL;
+	}
+
+	if ((p = strchr(host, ':'))) {
+		*p++ = '\0';
+		port = kws_parse_port(p);
+	}
+
+	if (!*host) {
+		ks_log(KS_LOG_ERROR, "No host to connect to\n");
+		return KS_STATUS_FAIL;
+	}
+
+	if (!port) {
+		ks_log(KS_LOG_ERROR, "Not connecting: the url's port is not a number from 1 to 65535\n");
+		return KS_STATUS_FAIL;
+	}
+
+	if (ks_addr_getbyname(host, port, AF_UNSPEC, &addr) != KS_STATUS_SUCCESS) {
+		ks_log(KS_LOG_ERROR, "Failed to look up the host [%s]\n", host);
+		return KS_STATUS_FAIL;
+	}
+
+	if (!(ssl_ctx = kws_create_verifying_ssl_ctx(host))) {
+		return KS_STATUS_FAIL;
+	}
+
+	if ((sock = ks_socket_connect_ex(SOCK_STREAM, IPPROTO_TCP, &addr, timeout_ms)) == KS_SOCK_INVALID) {
+		ks_log(KS_LOG_ERROR, "Failed to connect to [%s] port %u\n", host, (unsigned int)port);
+		SSL_CTX_free(ssl_ctx);
+		return KS_STATUS_FAIL;
+	}
+
+	kws_create(&kws, pool);
+	kws->verify_peer = 1;
+	kws->req_uri = path;
+	kws->req_host = host;
+	kws->req_proto = ks_pstrdup(pool, ks_json_get_object_string(params, "protocol", NULL));
+
+	/* The kws has the context and the socket from here on: when kws_init_ex()
+	 * fails it destroys the kws, and them with it. */
+	kws->destroy_ssl_ctx = 1;
+
+	if (kws_init_ex(&kws, sock, ssl_ctx, NULL, flags | KWS_CLOSE_SOCK, pool, params) != KS_STATUS_SUCCESS) {
+		return KS_STATUS_FAIL;
+	}
+
+	*kwsP = kws;
+
+	return KS_STATUS_SUCCESS;
 }
 
 KS_DECLARE(int) kws_wait_sock(kws_t *kws, uint32_t ms, ks_poll_t flags)
