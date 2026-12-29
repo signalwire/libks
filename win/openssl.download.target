@@ -26,8 +26,8 @@
 
   <Target Name="opensslBinariesDownloadTarget" BeforeTargets="Build" DependsOnTargets="7za">  
       <DownloadPackageTask 
-           package="http://files.freeswitch.org/windows/packages/openssl/$(OpenSSLVersion)/openssl-$(OpenSSLVersion)-binaries-$(Platform.ToLower())-$(Configuration.ToLower()).zip"
-           expectfileordirectory="$(BaseDir)openssl-$(OpenSSLVersion)\binaries\$(Platform.ToLower())\$(Configuration.ToLower())" 
+           package="https://github.com/freeswitch/windows-deps/releases/download/openssl-v$(OpenSSLVersion)_$(OpenSSLBuildNumber)/openssl-$(OpenSSLVersion)_$(OpenSSLBuildNumber)-binaries-$(Platform.ToLower())-$(Configuration.ToLower()).zip"
+           expectfileordirectory="$(OpenSSLLibDir)\binaries\$(Platform)\$(Configuration)\libcrypto.lib"
            outputfolder=""
            outputfilename="" 
            extractto="$(BaseDir)"
@@ -35,8 +35,8 @@
   </Target> 
   <Target Name="opensslHeadersDownloadTarget" BeforeTargets="Build" DependsOnTargets="7za">  
       <DownloadPackageTask 
-           package="http://files.freeswitch.org/windows/packages/openssl/$(OpenSSLVersion)/openssl-$(OpenSSLVersion)-headers.zip"
-           expectfileordirectory="$(BaseDir)openssl-$(OpenSSLVersion)\include" 
+           package="https://github.com/freeswitch/windows-deps/releases/download/openssl-v$(OpenSSLVersion)_$(OpenSSLBuildNumber)/openssl-$(OpenSSLVersion)_$(OpenSSLBuildNumber)-headers.zip"
+           expectfileordirectory="$(OpenSSLLibDir)\include\openssl\ssl.h"
            outputfolder=""
            outputfilename="" 
            extractto="$(BaseDir)"
