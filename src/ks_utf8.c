@@ -303,7 +303,8 @@ KS_DECLARE(int) ks_u8_unescape(char *buf, int sz, char *src)
 	char temp[4];
 
 	while (*src && c < sz) {
-		if (*src == '\\') {
+		/* a trailing escape has no character to read and is copied as is */
+		if (*src == '\\' && *(src + 1)) {
 			src++;
 			amt = ks_u8_read_escape_sequence(src, &ch);
 		}

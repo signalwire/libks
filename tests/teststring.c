@@ -102,10 +102,47 @@ static int test_separate_string_trailing_escape()
 	return passed;
 }
 
+static int check_u8_unescape(char *src, const char *expected)
+{
+	char buf[16];
+	int passed = 1;
+	int len = ks_u8_unescape(buf, (int)sizeof(buf), src);
+
+	printf("Checking the unescape of \"%s\"\n", src);
+	passed &= ok(len == (int)strlen(expected));
+	passed &= ok(!strcmp(buf, expected));
+
+	return passed;
+}
+
+/* The sources carry more text after their terminator, so reading past it shows in the output */
+static int test_u8_unescape_trailing_escape()
+{
+	char one[] = "a\\\0b";
+	char lone[] = "\\\0b";
+	char escaped[] = "a\\\\\0b";
+	char odd[] = "a\\\\\\\0b";
+	char unicode[] = "\\u220e\0b";
+	int passed = 1;
+
+	passed &= check_u8_unescape(one, "a\\");
+	passed &= check_u8_unescape(lone, "\\");
+	passed &= check_u8_unescape(escaped, "a\\");
+	passed &= check_u8_unescape(odd, "a\\\\");
+	passed &= check_u8_unescape(unicode, "\xe2\x88\x8e");
+
+	return passed;
+}
+
 int main(int argc, char **argv)
 {
+	int passed = 1;
+
 	ks_init();
 	test_human_size();
 
-	return test_separate_string_trailing_escape() ? 0 : 1;
+	passed &= test_separate_string_trailing_escape();
+	passed &= test_u8_unescape_trailing_escape();
+
+	return passed ? 0 : 1;
 }
