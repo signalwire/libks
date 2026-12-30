@@ -185,9 +185,10 @@ static void * CJSON_CDECL internal_realloc(void *pointer, size_t size)
 
 static internal_hooks global_hooks = { internal_malloc, internal_free, internal_realloc };
 
-/* libks local change: zero a buffer before releasing it, so JSON text, strings and numbers do not
- * stay in freed memory. memset is called through a volatile function pointer: the compiler cannot
- * know the call is memset, so it cannot drop it as a store to memory that is about to be freed. */
+/* libks local change: zero a buffer before it is released or goes out of scope, so JSON text, strings
+ * and numbers do not stay in it. memset is called through a volatile function pointer: the compiler
+ * cannot know the call is memset, so it cannot drop it as a store to memory that is about to be freed
+ * or to go out of scope. */
 static void *(CJSON_CDECL *const volatile wipe_memset)(void *, int, size_t) = memset;
 
 static void wipe_and_free(const internal_hooks * const hooks, void *pointer, size_t size)
@@ -658,6 +659,8 @@ static kJSON_bool print_number(const kJSON * const item, printbuffer * const out
     /* sprintf failed or buffer overrun occurred */
     if ((length < 0) || (length > (int)(sizeof(number_buffer) - 1)))
     {
+        /* libks local change: wipe the number's text before returning */
+        wipe_memset(number_buffer, 0, sizeof(number_buffer));
         return false;
     }
 
@@ -665,6 +668,8 @@ static kJSON_bool print_number(const kJSON * const item, printbuffer * const out
     output_pointer = ensure(output_buffer, (size_t)length + sizeof(""));
     if (output_pointer == NULL)
     {
+        /* libks local change: wipe the number's text before returning */
+        wipe_memset(number_buffer, 0, sizeof(number_buffer));
         return false;
     }
 
@@ -683,6 +688,9 @@ static kJSON_bool print_number(const kJSON * const item, printbuffer * const out
     output_pointer[i] = '\0';
 
     output_buffer->offset += (size_t)length;
+
+    /* libks local change: wipe the number's text before returning */
+    wipe_memset(number_buffer, 0, sizeof(number_buffer));
 
     return true;
 }
