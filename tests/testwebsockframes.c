@@ -339,18 +339,7 @@ static int test_frames(const char *ip, int with_handshake, int which)
 		if (!r) {
 			diag("buffered bytes: WRITE asked -> %d, READ|WRITE asked -> %d", w, rw);
 		}
-	} else if (which == CASE_BAD_LENGTH) {
-		kws_opcode_t oc = WSOC_INVALID;
-		uint8_t *data = NULL;
-		ks_ssize_t got = kws_read_frame(kws, &oc, &data);
-
-		/* kws_read_frame reports a protocol error as a close: opcode WSOC_CLOSE,
-		 * nothing read (what kws_close returns), and the connection down. */
-		r = (oc == WSOC_CLOSE && got <= 0);
-		if (!r) {
-			diag("bad length: got opcode %d, %ld bytes; wanted a close", (int)oc, (long)got);
-		}
-	} else if (which == CASE_HUGE_LENGTH || which == CASE_HUGE_TOTAL || which == CASE_OVER_LIMIT) {
+	} else if (which == CASE_BAD_LENGTH || which == CASE_HUGE_LENGTH || which == CASE_HUGE_TOTAL || which == CASE_OVER_LIMIT) {
 		kws_opcode_t oc = WSOC_INVALID;
 		uint8_t *data = NULL;
 		ks_ssize_t got = kws_read_frame(kws, &oc, &data);
@@ -398,7 +387,7 @@ int main(void)
 
 	ok(test_frames("127.0.0.1", 0, CASE_SHORT_FRAMES), "short frames arriving together after the handshake are each read whole");
 	ok(test_frames("127.0.0.1", 1, CASE_SHORT_FRAMES), "short frames arriving with the handshake response are each read whole");
-	ok(test_frames("127.0.0.1", 0, CASE_BAD_LENGTH), "a 64-bit length of 2^63 or more closes the connection");
+	ok(test_frames("127.0.0.1", 0, CASE_BAD_LENGTH), "a 64-bit length of 2^63 or more closes the connection as too big");
 	ok(test_frames("127.0.0.1", 1, CASE_WRITABLE), "a socket with bytes held in kws still answers whether it can be written");
 	ok(test_frames("127.0.0.1", 0, CASE_LONG_READ), "a frame with a 64-bit length is read whole, its length taken big-endian");
 	ok(test_frames("127.0.0.1", 0, CASE_LONG_WRITE), "a frame with a 64-bit length is written with it big-endian");

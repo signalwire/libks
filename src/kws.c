@@ -1918,7 +1918,7 @@ KS_DECLARE(ks_ssize_t) kws_read_frame(kws_t *kws, kws_opcode_t *oc, uint8_t **da
 				if (ntoh64(u64) > (uint64_t)(((size_t)-1) >> 1)) {
 					ks_log(KS_LOG_ERROR, "Read frame error because the 64-bit payload length is out of range\n");
 					*oc = WSOC_CLOSE;
-					return kws_close(kws, WS_NONE);
+					return kws_close(kws, WS_DATA_TOO_BIG);
 				}
 				kws->plen = (ks_ssize_t)ntoh64(u64);
 			} else if (kws->plen == 126) {
