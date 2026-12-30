@@ -819,9 +819,8 @@ static void mout(void *arg, const char *zNewText, int nNewChar, const char *file
 			} else {
 				char *zNew;
 				zNew = pM->xRealloc(pM->zText, pM->nAlloc, pM->arg, file, line, tag);
-				if (zNew) {
-					pM->zText = zNew;
-				}
+				ks_assertd(zNew);
+				pM->zText = zNew;
 			}
 		}
 	}

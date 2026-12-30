@@ -1796,7 +1796,7 @@ KS_DECLARE(ks_ssize_t) kws_read_frame(kws_t *kws, kws_opcode_t *oc, uint8_t **da
 	char *maskp;
 	int ll = 0;
 	int frag = 0;
-	int blen;
+	ks_ssize_t blen;
 
 	kws->body = kws->bbuffer;
 	kws->packetlen = 0;
@@ -1918,7 +1918,7 @@ KS_DECLARE(ks_ssize_t) kws_read_frame(kws_t *kws, kws_opcode_t *oc, uint8_t **da
 				if (ntoh64(u64) > (uint64_t)(((size_t)-1) >> 1)) {
 					ks_log(KS_LOG_ERROR, "Read frame error because the 64-bit payload length is out of range\n");
 					*oc = WSOC_CLOSE;
-					return kws_close(kws, WS_NONE);
+					return kws_close(kws, WS_DATA_TOO_BIG);
 				}
 				kws->plen = (ks_ssize_t)ntoh64(u64);
 			} else if (kws->plen == 126) {
@@ -1969,7 +1969,14 @@ KS_DECLARE(ks_ssize_t) kws_read_frame(kws_t *kws, kws_opcode_t *oc, uint8_t **da
 			}
 
 			/* size already written to the body */
-			blen = (int)(kws->body - kws->bbuffer);
+			blen = kws->body - kws->bbuffer;
+
+			/* blen + plen + 1 must not overflow: a wrapped total looks small and skips the limit and the resize below */
+			if (kws->plen >= (ks_ssize_t)(((ks_size_t)-1) >> 1) - blen) {
+				ks_log(KS_LOG_ERROR, "Read frame error because the total payload length is out of range\n");
+				*oc = WSOC_CLOSE;
+				return kws_close(kws, WS_DATA_TOO_BIG);
+			}
 
 			/* The bbuffer for the body of the message should always be 1 larger than the total size (for null term) */
 			if (blen + kws->plen >= (ks_ssize_t)kws->bbuflen) {
@@ -1985,14 +1992,17 @@ KS_DECLARE(ks_ssize_t) kws_read_frame(kws_t *kws, kws_opcode_t *oc, uint8_t **da
 					/* size limit */
 					ks_log(KS_LOG_ERROR, "Read frame error because: payload length is too big\n");
 					*oc = WSOC_CLOSE;
-					return kws_close(kws, WS_NONE);
+					return kws_close(kws, WS_DATA_TOO_BIG);
 				}
 
 				// make room for entire payload plus null terminator
 				if ((tmp = ks_pool_resize(kws->bbuffer, (unsigned long)kws->bbuflen))) {
 					kws->bbuffer = tmp;
 				} else {
-					abort();
+					/* the peer chose this length, so close and do not abort */
+					ks_log(KS_LOG_ERROR, "Read frame error because: no memory for the payload\n");
+					*oc = WSOC_CLOSE;
+					return kws_close(kws, WS_DATA_TOO_BIG);
 				}
 
 				kws->body = kws->bbuffer + blen;

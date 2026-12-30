@@ -64,6 +64,12 @@ static const uint8_t FRAMES[] = { 0x89, 0x00, 0x81, 0x05, 'h', 'e', 'l', 'l', 'o
  * would read that byte as a one-byte frame instead of closing. */
 static const uint8_t BAD_LENGTH[] = { 0x82, 0x7F, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xAA };
 
+/* A BINARY frame that declares 2^62 bytes: a valid length that no allocation can hold. */
+static const uint8_t HUGE_LENGTH[] = { 0x82, 0x7F, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xAA };
+
+/* A first fragment of 4 bytes, then a last one that declares 2^63 - 1: the total overflows. */
+static const uint8_t HUGE_TOTAL[] = { 0x02, 0x04, 1, 2, 3, 4, 0x80, 0x7F, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xAA };
+
 struct frames_srv {
 	ks_socket_t sock;
 	int with_handshake;      /* the frames go out in the same send as the 101 */
@@ -214,7 +220,7 @@ static int expect_frame(kws_t *kws, kws_opcode_t want_oc, const void *want, ks_s
 	return 1;
 }
 
-enum { CASE_SHORT_FRAMES, CASE_BAD_LENGTH, CASE_WRITABLE, CASE_LONG_READ, CASE_LONG_WRITE };
+enum { CASE_SHORT_FRAMES, CASE_BAD_LENGTH, CASE_WRITABLE, CASE_LONG_READ, CASE_LONG_WRITE, CASE_HUGE_LENGTH, CASE_HUGE_TOTAL, CASE_OVER_LIMIT };
 
 static int test_frames(const char *ip, int with_handshake, int which)
 {
@@ -226,6 +232,7 @@ static int test_frames(const char *ip, int with_handshake, int which)
 	kws_t *kws = NULL;
 	int r = 0;
 	uint8_t *long_frame = NULL;
+	ks_json_t *params = NULL;
 	static const uint8_t two[] = { 0x01, 0x02 };
 
 	ks_pool_open(&pool);
@@ -233,8 +240,18 @@ static int test_frames(const char *ip, int with_handshake, int which)
 	srv.frames = which == CASE_BAD_LENGTH ? BAD_LENGTH : FRAMES;
 	srv.frames_len = which == CASE_BAD_LENGTH ? sizeof(BAD_LENGTH) : sizeof(FRAMES);
 	srv.read_header = which == CASE_LONG_WRITE;
+	if (which == CASE_HUGE_LENGTH) {
+		srv.frames = HUGE_LENGTH;
+		srv.frames_len = sizeof(HUGE_LENGTH);
+	} else if (which == CASE_HUGE_TOTAL) {
+		srv.frames = HUGE_TOTAL;
+		srv.frames_len = sizeof(HUGE_TOTAL);
+	} else if (which == CASE_OVER_LIMIT) {
+		params = ks_json_create_object();
+		ks_json_add_number_to_object(params, "payload_size_max", LONG_LEN); /* one short: the null terminator counts */
+	}
 
-	if (which == CASE_LONG_READ || which == CASE_LONG_WRITE) {
+	if (which == CASE_LONG_READ || which == CASE_LONG_WRITE || which == CASE_OVER_LIMIT) {
 		ks_size_t i;
 
 		/* A BINARY frame with a 64-bit length, big-endian on the wire as RFC
@@ -270,7 +287,7 @@ static int test_frames(const char *ip, int with_handshake, int which)
 		diag("connect failed");
 		goto end;
 	}
-	if (kws_init(&kws, cl_sock, NULL, "/frames:localhost", KWS_BLOCK, pool) != KS_STATUS_SUCCESS) {
+	if (kws_init_ex(&kws, cl_sock, NULL, "/frames:localhost", KWS_BLOCK, pool, params) != KS_STATUS_SUCCESS) {
 		diag("client handshake failed");
 		goto end;
 	}
@@ -286,7 +303,7 @@ static int test_frames(const char *ip, int with_handshake, int which)
 			diag("frames did not arrive with the handshake response");
 			goto end;
 		}
-	} else if (which != CASE_LONG_READ && which != CASE_LONG_WRITE && !wait_for_bytes(cl_sock, srv.frames_len)) {
+	} else if (which != CASE_LONG_READ && which != CASE_LONG_WRITE && which != CASE_OVER_LIMIT && !wait_for_bytes(cl_sock, srv.frames_len)) {
 		diag("frames did not arrive");
 		goto end;
 	}
@@ -322,16 +339,14 @@ static int test_frames(const char *ip, int with_handshake, int which)
 		if (!r) {
 			diag("buffered bytes: WRITE asked -> %d, READ|WRITE asked -> %d", w, rw);
 		}
-	} else if (which == CASE_BAD_LENGTH) {
+	} else if (which == CASE_BAD_LENGTH || which == CASE_HUGE_LENGTH || which == CASE_HUGE_TOTAL || which == CASE_OVER_LIMIT) {
 		kws_opcode_t oc = WSOC_INVALID;
 		uint8_t *data = NULL;
 		ks_ssize_t got = kws_read_frame(kws, &oc, &data);
 
-		/* kws_read_frame reports a protocol error as a close: opcode WSOC_CLOSE,
-		 * nothing read (what kws_close returns), and the connection down. */
-		r = (oc == WSOC_CLOSE && got <= 0);
+		r = (oc == WSOC_CLOSE && got == -WS_DATA_TOO_BIG);
 		if (!r) {
-			diag("bad length: got opcode %d, %ld bytes; wanted a close", (int)oc, (long)got);
+			diag("too big: got opcode %d, %ld bytes; wanted a close with %d", (int)oc, (long)got, -WS_DATA_TOO_BIG);
 		}
 	} else {
 		r = expect_frame(kws, WSOC_PING, NULL, 0) &&
@@ -356,6 +371,7 @@ static int test_frames(const char *ip, int with_handshake, int which)
 	ks_socket_close(&cl_sock);
 	ks_pool_close(&pool);
 	free(long_frame);
+	ks_json_delete(&params);
 
 	return r;
 }
@@ -367,14 +383,17 @@ int main(void)
 
 	ks_init();
 
-	plan(6);
+	plan(9);
 
 	ok(test_frames("127.0.0.1", 0, CASE_SHORT_FRAMES), "short frames arriving together after the handshake are each read whole");
 	ok(test_frames("127.0.0.1", 1, CASE_SHORT_FRAMES), "short frames arriving with the handshake response are each read whole");
-	ok(test_frames("127.0.0.1", 0, CASE_BAD_LENGTH), "a 64-bit length of 2^63 or more closes the connection");
+	ok(test_frames("127.0.0.1", 0, CASE_BAD_LENGTH), "a 64-bit length of 2^63 or more closes the connection as too big");
 	ok(test_frames("127.0.0.1", 1, CASE_WRITABLE), "a socket with bytes held in kws still answers whether it can be written");
 	ok(test_frames("127.0.0.1", 0, CASE_LONG_READ), "a frame with a 64-bit length is read whole, its length taken big-endian");
 	ok(test_frames("127.0.0.1", 0, CASE_LONG_WRITE), "a frame with a 64-bit length is written with it big-endian");
+	ok(test_frames("127.0.0.1", 0, CASE_OVER_LIMIT), "a frame over payload_size_max closes the connection as too big");
+	ok(test_frames("127.0.0.1", 0, CASE_HUGE_LENGTH), "a frame too big to allocate closes the connection, the process stays up");
+	ok(test_frames("127.0.0.1", 0, CASE_HUGE_TOTAL), "fragments whose total length overflows close the connection");
 
 	ks_shutdown();
 

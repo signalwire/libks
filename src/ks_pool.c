@@ -1249,7 +1249,12 @@ KS_DECLARE(void *) __ks_pool_resize_ex(void *old_addr, const ks_size_t new_size,
 
 	required = KS_POOL_PREFIX_SIZE + new_size + KS_POOL_FENCE_SIZE;
 	new_addr = realloc((void *)prefix, required);
-	ks_assert(new_addr);
+	if (!new_addr) {
+		/* the old block is still valid */
+		ks_mutex_unlock(pool->mutex);
+		SET_POINTER(error_p, KS_STATUS_NO_MEM);
+		return NULL;
+	}
 
 	prefix = (ks_pool_prefix_t *)new_addr;
 
